@@ -1,0 +1,12 @@
+import {openDb,passwordHash,token,transaction} from '../db.mjs';
+import {randomUUID} from 'node:crypto';
+process.umask(0o077);
+if(process.env.NODE_ENV==='production')throw Error('Demo is not allowed in production.');
+const db=openDb(process.env.DATABASE_PATH||'data/blynx.sqlite');
+const org=randomUUID(),admin=randomUUID(),student=randomUUID(),password=token(),hash=await passwordHash(password);
+transaction(db,()=>{db.prepare('INSERT INTO institutes VALUES(?,?,?)').run(org,'Northfield Demo Institute','campus-demo');const member=db.prepare('INSERT INTO members(id,org,email,name,role,password) VALUES(?,?,?,?,?,?)');member.run(admin,org,'admin@example.test','Demo Admin','admin',hash);member.run(student,org,'builder@example.test','Demo Builder','student',hash);
+const p=db.prepare('INSERT INTO problems(id,org,owner,title,description,category,created) VALUES(?,?,?,?,?,?,?)');
+p.run(randomUUID(),org,admin,'Reserve shared lab equipment','Create a reservation system for shared laboratory equipment, with availability and booking confirmation.','Campus operations',Date.now());
+p.run(randomUUID(),org,admin,'Find accessible campus rooms','Build an accessible campus directory showing rooms with step-free access and helpful navigation information.','Accessibility',Date.now()-1);
+p.run(randomUUID(),org,admin,'Coordinate peer study sessions','Help students organize study groups around upcoming exams with a simple campus-only schedule.','Academics',Date.now()-2);});
+console.log('Synthetic demo only. Institute code: campus-demo\nAdmin: admin@example.test\nStudent: builder@example.test\nGenerated demo password: '+password);db.close();

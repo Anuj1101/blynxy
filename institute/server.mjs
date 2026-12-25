@@ -1,0 +1,186 @@
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { openDb, token, digest, passwordHash, verifyPassword, transaction } from './db.mjs';
+
+const categories=['Campus operations','Academics','Student life','Accessibility','Developer tools','Other'];
+const states=['open','building','review','published'];
+const TEN_HOURS=10*60*60*1000;
+const dummyHash='00000000000000000000000000000000:'+ '00'.repeat(64);
+const assets = new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']]].map(([k,[f,t]])=>[k,[readFileSync(new URL('./public/'+f,import.meta.url)),t]]));
+class ApiError extends Error {constructor(status,message){super(message);this.status=status;}}
+const fail=(code,msg)=>{throw new ApiError(code,msg)};
+const str=(v,label,min,max)=>{if(typeof v!=='string'||v.trim().length<min||v.trim().length>max||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v))fail(400,'Invalid '+label);return v.trim()};
+const email=v=>{const x=str(v,'email',5,254).toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))fail(400,'Invalid email');return x};
+const password=v=>{if(typeof v!=='string'||v.length<12||v.length>128)fail(400,'Password must contain 12–128 characters');return v};
+const choice=(v,options,label)=>{if(!options.includes(v))fail(400,'Invalid '+label);return v};
+const link=v=>{let u;try{u=new URL(str(v,'tool URL',8,2048));}catch{fail(400,'Invalid tool URL')};if(u.protocol!=='https:'||u.username||u.password||!u.hostname.includes('.'))fail(400,'Use a public HTTPS URL without credentials');return u.href};
+const id=()=>randomUUID();
+const getCookie=req=>{const raw=req.headers.cookie||'';const match=raw.match(/(?:^|;\s*)bx_session=([A-Za-z0-9_-]{43})(?:;|$)/);return match?.[1]};
+async function body(req){
+  if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))fail(415,'Expected application/json');
+  const chunks=[];let size=0;
+  for await(const chunk of req){size+=chunk.length;if(size>16384)fail(413,'Request too large');chunks.push(chunk);}
+  let data;try{data=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{fail(400,'Invalid JSON')};if(!data||Array.isArray(data)||typeof data!=='object')fail(400,'Expected an object');return data;
+}
+export function createApp({db,origin,secureCookie=false,now=Date.now}){
+  if(!origin||new URL(origin).origin!==origin)throw Error('APP_ORIGIN must be an exact origin, without trailing slash.');
+  if(secureCookie&&!origin.startsWith('https://'))throw Error('Production requires HTTPS APP_ORIGIN.');
+  const q=(sql,...args)=>db.prepare(sql).get(...args);
+  const list=(sql,...args)=>db.prepare(sql).all(...args);
+  const run=(sql,...args)=>db.prepare(sql).run(...args);
+  const limits=new Map();
+  let passwordWork=0;
+  async function passwordJob(fn){if(passwordWork>=4)fail(429,'Authentication busy. Try again shortly.');passwordWork++;try{return await fn()}finally{passwordWork--}}
+  function limit(key,max,period){
+    const t=now();if(limits.size>=10000){for(const [k,v] of limits)if(v.until<=t)limits.delete(k);if(limits.size>=10000&&!limits.has(key))fail(429,'Too many requests');}
+    let entry=limits.get(key);if(!entry||entry.until<=t){entry={count:0,until:t+period};limits.set(key,entry);}
+    if(++entry.count>max)fail(429,'Too many requests. Try again later.');
+  }
+  function auth(req){const raw=getCookie(req);if(!raw)return null;return q('SELECT m.id,m.org,m.name,m.email,m.role,i.name institute,i.slug,s.csrf,s.hash session FROM sessions s JOIN members m ON s.org=m.org AND s.member=m.id JOIN institutes i ON m.org=i.id WHERE s.hash=? AND s.expires>? AND m.active=1',digest(raw),now());}
+  function profile(m){return {id:m.id,name:m.name,email:m.email,role:m.role,institute:m.institute,slug:m.slug,csrf:m.csrf}}
+  function cookie(res,value,age){res.setHeader('Set-Cookie','bx_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+age+(secureCookie?'; Secure':''));}
+  function session(res,m,req){const old=getCookie(req);const raw=token();const csrf=token();transaction(db,()=>{run('DELETE FROM sessions WHERE expires<=?',now());if(old)run('DELETE FROM sessions WHERE hash=?',digest(old));run('INSERT INTO sessions VALUES(?,?,?,?,?)',digest(raw),m.org,m.id,csrf,now()+TEN_HOURS);});cookie(res,raw,TEN_HOURS/1000);return {...profile(m),csrf}}
+  function audit(m,action,target){run('INSERT INTO audit(org,actor,action,target,created) VALUES(?,?,?,?,?)',m.org,m.id,action,target,now())}
+  function problem(m,pid){const p=q('SELECT p.*,m.name owner_name FROM problems p JOIN members m ON m.org=p.org AND m.id=p.owner WHERE p.org=? AND p.id=?',m.org,pid);if(!p)fail(404,'Problem not found');return p;}
+  function reviewer(m,p){return p.owner===m.id||m.role==='admin'||m.role==='faculty'}
+  function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(data));}
+  const server=http.createServer(async(req,res)=>{
+    res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()');
+    if(secureCookie)res.setHeader('Strict-Transport-Security','max-age=31536000');
+    try{
+      const url=new URL(req.url,origin),path=url.pathname,method=req.method;
+      if(method==='GET'&&path==='/healthz'){q('SELECT 1');return json(res,200,{ok:true});}
+      if(method==='GET'&&assets.has(path)){const [data,type]=assets.get(path);res.writeHead(200,{'Content-Type':type,'Cache-Control':'no-cache'});return res.end(data);}
+      if(!path.startsWith('/api/'))fail(404,'Not found');
+      if(!['GET','POST'].includes(method))fail(405,'Method not allowed');
+      if(method==='POST'&&req.headers.origin!==origin)fail(403,'Origin not allowed');
+      const m=auth(req);
+      async function authenticatedBody(){const data=await body(req);if(!auth(req))fail(401,'Sign in required.');return data;}
+      if(method==='POST'&&path==='/api/login'){
+        limit('login-ip:'+req.socket.remoteAddress,100,600000);
+        const b=await body(req),e=email(b.email),pw=password(b.password),slug=str(b.institute,'institute code',2,80).toLowerCase();
+        limit('login-account:'+slug+':'+digest(e),8,600000);
+        const member=q('SELECT m.*,i.name institute,i.slug FROM members m JOIN institutes i ON m.org=i.id WHERE m.email=? AND i.slug=? AND m.active=1',e,slug);
+        const match=await passwordJob(()=>verifyPassword(pw,member?.password||dummyHash));
+        if(!member||!match)fail(401,'Incorrect institute, email or password.');
+        return json(res,200,session(res,member,req));
+      }
+      if(method==='POST'&&path==='/api/join'){
+        limit('join:'+req.socket.remoteAddress,60,600000);
+        const b=await body(req),raw=str(b.code,'invite code',43,43),name=str(b.name,'name',2,80),pw=password(b.password);
+        const inv=q('SELECT * FROM invites WHERE hash=? AND used=0 AND expires>?',digest(raw),now());if(!inv)fail(400,'Invite is invalid or expired.');
+        if(q('SELECT 1 FROM members WHERE org=? AND email=?',inv.org,inv.email))fail(409,'Account already exists.');
+        const pass=await passwordJob(()=>passwordHash(pw)),mid=id();
+        transaction(db,()=>{const changed=run('UPDATE invites SET used=1 WHERE hash=? AND used=0 AND expires>?',digest(raw),now());if(changed.changes!==1)fail(400,'Invite is invalid or expired.');if(q('SELECT 1 FROM members WHERE org=? AND email=?',inv.org,inv.email))fail(409,'Account already exists.');run('INSERT INTO members(id,org,email,name,role,password) VALUES(?,?,?,?,?,?)',mid,inv.org,inv.email,name,inv.role,pass);});
+        const member=q('SELECT m.*,i.name institute,i.slug FROM members m JOIN institutes i ON m.org=i.id WHERE m.id=?',mid);
+        return json(res,201,session(res,member,req));
+      }
+      if(!m)fail(401,'Sign in required.');
+      if(method==='POST'){
+        if(req.headers['x-csrf-token']!==m.csrf)fail(403,'CSRF validation failed');
+        limit('write:'+m.id,120,60000);
+      }
+      if(method==='GET'&&path==='/api/me')return json(res,200,profile(m));
+      if(method==='POST'&&path==='/api/logout'){run('DELETE FROM sessions WHERE hash=?',m.session);cookie(res,'',0);return json(res,200,{ok:true});}
+      if(method==='POST'&&path==='/api/password'){
+        const b=await authenticatedBody(),current=password(b.current),next=password(b.next);
+        limit('password:'+m.id,5,600000);
+        const stored=q('SELECT password FROM members WHERE org=? AND id=? AND active=1',m.org,m.id);
+        if(!stored||!await passwordJob(()=>verifyPassword(current,stored.password)))fail(403,'Current password is incorrect.');
+        if(current===next)fail(400,'Choose a different password.');
+        const ph=await passwordJob(()=>passwordHash(next));
+        transaction(db,()=>{const result=run('UPDATE members SET password=? WHERE org=? AND id=? AND password=? AND active=1',ph,m.org,m.id,stored.password);if(result.changes!==1)fail(409,'Account changed. Please sign in again.');run('DELETE FROM sessions WHERE org=? AND member=?',m.org,m.id);audit(m,'password.changed',m.id);});
+        cookie(res,'',0);return json(res,200,{ok:true});
+      }
+      if(method==='GET'&&path==='/api/admin/members'){
+        if(m.role!=='admin')fail(403,'Admin permission required.');
+        const page=Number(url.searchParams.get('page')||1);if(!Number.isInteger(page)||page<1||page>10000)fail(400,'Invalid page');
+        return json(res,200,{items:list('SELECT id,name,email,role,active FROM members WHERE org=? ORDER BY name,id LIMIT 50 OFFSET ?',m.org,(page-1)*50),total:q('SELECT count(*) total FROM members WHERE org=?',m.org).total,page});
+      }
+      const memberMatch=path.match(/^\/api\/admin\/members\/([a-f0-9-]{36})$/);
+      if(method==='POST'&&memberMatch){
+        if(m.role!=='admin')fail(403,'Admin permission required.');
+        const b=await authenticatedBody();if(typeof b.active!=='boolean')fail(400,'Invalid member state');
+        const target=q('SELECT id,role FROM members WHERE org=? AND id=?',m.org,memberMatch[1]);if(!target)fail(404,'Member not found');
+        if(target.role==='admin')fail(403,'Administrator accounts require operator management.');
+        transaction(db,()=>{run('UPDATE members SET active=? WHERE org=? AND id=?',Number(b.active),m.org,target.id);if(!b.active)run('DELETE FROM sessions WHERE org=? AND member=?',m.org,target.id);audit(m,b.active?'member.reactivated':'member.suspended',target.id)});
+        return json(res,200,{ok:true});
+      }
+      if(method==='GET'&&path==='/api/overview'){
+        const counts=q("SELECT count(*) total,count(CASE WHEN status='open' THEN 1 END) open,count(CASE WHEN status='building' THEN 1 END) building,count(CASE WHEN status='review' THEN 1 END) review,count(CASE WHEN status='published' THEN 1 END) published FROM problems WHERE org=?",m.org);
+        return json(res,200,{...counts,members:q('SELECT count(*) total FROM members WHERE org=? AND active=1',m.org).total});
+      }
+      if(method==='GET'&&path==='/api/problems'){
+        const search=str(url.searchParams.get('q')||'','search',0,100),status=url.searchParams.get('status')||'',page=Number(url.searchParams.get('page')||1);
+        if(status&&!states.includes(status)||!Number.isInteger(page)||page<1||page>10000)fail(400,'Invalid filter');
+        const args=[m.org,'%'+search+'%','%'+search+'%',status,status];
+        const where="p.org=? AND (p.title LIKE ? OR p.description LIKE ?) AND (?='' OR p.status=?)";
+        const rows=list('SELECT p.*,m.name owner_name,(SELECT count(*) FROM applications a WHERE a.org=p.org AND a.problem=p.id) applicants FROM problems p JOIN members m ON m.org=p.org AND m.id=p.owner WHERE '+where+' ORDER BY p.created DESC,p.id LIMIT 20 OFFSET ?',...args,(page-1)*20);
+        return json(res,200,{items:rows,total:q('SELECT count(*) total FROM problems p WHERE '+where,...args).total,page});
+      }
+      if(method==='POST'&&path==='/api/problems'){
+        const b=await authenticatedBody(),pid=id();
+        const values=[pid,m.org,m.id,str(b.title,'title',5,120),str(b.description,'description',20,4000),choice(b.category,categories,'category'),now()];
+        transaction(db,()=>{run('INSERT INTO problems(id,org,owner,title,description,category,created) VALUES(?,?,?,?,?,?,?)',...values);audit(m,'problem.created',pid)});
+        return json(res,201,{id:pid});
+      }
+      const match=path.match(/^\/api\/problems\/([a-f0-9-]{36})(?:\/(apply|applications|submit|review)(?:\/([a-f0-9-]{36}))?)?$/);
+      if(match){
+        const payload=method==='POST'?await authenticatedBody():null;
+        const [,pid,action,child]=match,p=problem(m,pid),canReview=reviewer(m,p);
+        const my=q('SELECT * FROM applications WHERE org=? AND problem=? AND member=?',m.org,pid,m.id);
+        if(method==='GET'&&!action){
+          const apps=canReview?list('SELECT a.id,a.member,a.note,a.status,a.created,m.name member_name FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member WHERE a.org=? AND a.problem=? ORDER BY a.created',m.org,pid):[];
+          const solutions=list("SELECT s.*,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.problem=? AND (s.status='approved' OR s.author=? OR ?=1) ORDER BY s.created DESC",m.org,pid,m.id,Number(canReview));
+          return json(res,200,{problem:p,application:my||null,applications:apps,solutions,canReview});
+        }
+        if(method==='POST'&&action==='apply'&&!child){const b=payload;if(m.role!=='student'||p.owner===m.id)fail(403,'Only other students can apply.');if(p.status!=='open')fail(409,'Applications are closed.');if(my)fail(409,'Already applied.');const aid=id();transaction(db,()=>{run('INSERT INTO applications(id,org,problem,member,note,created) VALUES(?,?,?,?,?,?)',aid,m.org,pid,m.id,str(b.note,'proposal',10,1000),now());audit(m,'application.created',aid)});return json(res,201,{id:aid});}
+        if(method==='POST'&&action==='applications'&&child){
+          if(!canReview)fail(403,'Review permission required.');const b=payload,decision=choice(b.decision,['accepted','declined'],'decision');
+          if(p.status!=='open')fail(409,'Applications are closed.');
+          const a=q('SELECT * FROM applications WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!a)fail(404,'Application not found');if(a.status!=='pending'||a.member===m.id)fail(409,'Application cannot be reviewed.');
+          transaction(db,()=>{run('UPDATE applications SET status=? WHERE org=? AND id=?',decision,m.org,child);if(decision==='accepted'){run("UPDATE problems SET status='building' WHERE org=? AND id=?",m.org,pid);run("UPDATE applications SET status='declined' WHERE org=? AND problem=? AND status='pending'",m.org,pid);}audit(m,'application.'+decision,child)});return json(res,200,{ok:true});
+        }
+        if(method==='POST'&&action==='submit'&&!child){
+          if(my?.status!=='accepted')fail(403,'Accepted builder required.');const b=payload;
+          if(p.status!=='building')fail(409,'Problem is not accepting submissions.');const sid=id();
+          const values=[sid,m.org,pid,m.id,str(b.title,'tool title',5,120),str(b.description,'tool description',20,3000),link(b.url),now()];
+          transaction(db,()=>{run('INSERT INTO solutions(id,org,problem,author,title,description,url,created) VALUES(?,?,?,?,?,?,?,?)',...values);run("UPDATE problems SET status='review' WHERE org=? AND id=?",m.org,pid);audit(m,'solution.submitted',sid)});return json(res,201,{id:sid});
+        }
+        if(method==='POST'&&action==='review'&&child){
+          if(!canReview)fail(403,'Review permission required.');const b=payload,decision=choice(b.decision,['approved','changes_requested'],'decision');
+          const s=q('SELECT * FROM solutions WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!s)fail(404,'Solution not found');if(s.author===m.id)fail(403,'Self-review is not allowed.');if(s.status!=='review'||p.status!=='review')fail(409,'Solution is not awaiting review.');
+          const feedback=str(b.feedback??'','feedback',decision==='changes_requested'?10:0,1000);
+          transaction(db,()=>{run('UPDATE solutions SET status=?,feedback=? WHERE org=? AND id=?',decision,feedback,m.org,child);run('UPDATE problems SET status=? WHERE org=? AND id=?',decision==='approved'?'published':'building',m.org,pid);audit(m,'solution.'+decision,child)});return json(res,200,{ok:true});
+        }
+      }
+      if(method==='GET'&&path==='/api/tools')return json(res,200,{items:list("SELECT s.id,s.problem,s.title,s.description,s.url,s.created,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.status='approved' ORDER BY s.created DESC LIMIT 100",m.org)});
+      if(method==='POST'&&path==='/api/invites'){
+        if(m.role!=='admin')fail(403,'Admin permission required.');const b=await authenticatedBody(),e=email(b.email),role=choice(b.role,['student','faculty'],'role'),raw=token(),expires=now()+48*60*60*1000;
+        if(q('SELECT 1 FROM members WHERE org=? AND email=?',m.org,e))fail(409,'Member already exists.');
+        transaction(db,()=>{run('DELETE FROM invites WHERE org=? AND email=? AND used=0',m.org,e);run('INSERT INTO invites(hash,org,email,role,expires) VALUES(?,?,?,?,?)',digest(raw),m.org,e,role,expires);audit(m,'invite.created',digest(raw))});return json(res,201,{code:raw,expires});
+      }
+      if(method==='GET'&&path==='/api/admin/audit'){
+        if(m.role!=='admin')fail(403,'Admin permission required.');
+        return json(res,200,{items:list('SELECT a.action,a.target,a.created,m.name actor_name FROM audit a JOIN members m ON m.org=a.org AND m.id=a.actor WHERE a.org=? ORDER BY a.id DESC LIMIT 100',m.org)});
+      }
+      fail(404,'Not found');
+    }catch(e){if(e instanceof ApiError){if(!res.headersSent)json(res,e.status,{error:e.message});else res.end();}else{console.error('Internal request failure',e.code||e.name);if(!res.headersSent)json(res,500,{error:'Something went wrong. Try again later.'});else res.end();}}
+  });
+  server.requestTimeout=15000;server.headersTimeout=10000;server.keepAliveTimeout=4000;server.maxHeadersCount=60;
+  return server;
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
+  process.umask(0o077);
+  const prod=process.env.NODE_ENV==='production',port=Number(process.env.PORT||3000);
+  if(prod&&(!process.env.APP_ORIGIN||!process.env.DATABASE_PATH||process.env.DATABASE_PATH===':memory:'||!process.env.DATABASE_PATH.startsWith('/')))throw Error('Production requires APP_ORIGIN and absolute persistent DATABASE_PATH.');
+  const origin=process.env.APP_ORIGIN||'http://127.0.0.1:'+port;
+  const db=openDb(process.env.DATABASE_PATH||'data/blynx.sqlite');
+  const server=createApp({db,origin,secureCookie:prod||origin.startsWith('https://')});
+  server.listen(port,prod?'0.0.0.0':'127.0.0.1',()=>console.log('Blynx listening on port '+port));
+  for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>server.close(()=>{db.close();process.exit(0)}));
+}
