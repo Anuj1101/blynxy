@@ -18,6 +18,7 @@ const password=v=>{if(typeof v!=='string'||v.length<12||v.length>128)fail(400,'P
 const choice=(v,options,label)=>{if(!options.includes(v))fail(400,'Invalid '+label);return v};
 const link=v=>{let u;try{u=new URL(str(v,'tool URL',8,2048));}catch{fail(400,'Invalid tool URL')};if(u.protocol!=='https:'||u.username||u.password||!u.hostname.includes('.'))fail(400,'Use a public HTTPS URL without credentials');return u.href};
 const id=()=>randomUUID();
+const integer=(v,label,min,max)=>{if(!Number.isInteger(v)||v<min||v>max)fail(400,'Invalid '+label);return v};
 const getCookie=req=>{const raw=req.headers.cookie||'';const match=raw.match(/(?:^|;\s*)bx_session=([A-Za-z0-9_-]{43})(?:;|$)/);return match?.[1]};
 async function body(req){
   if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))fail(415,'Expected application/json');
@@ -25,7 +26,7 @@ async function body(req){
   for await(const chunk of req){size+=chunk.length;if(size>16384)fail(413,'Request too large');chunks.push(chunk);}
   let data;try{data=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{fail(400,'Invalid JSON')};if(!data||Array.isArray(data)||typeof data!=='object')fail(400,'Expected an object');return data;
 }
-export function createApp({db,origin,secureCookie=false,now=Date.now}){
+export function createApp({db,origin,secureCookie=false,now=Date.now,verifyLogin=verifyPassword}){
   if(!origin||new URL(origin).origin!==origin)throw Error('APP_ORIGIN must be an exact origin, without trailing slash.');
   if(secureCookie&&!origin.startsWith('https://'))throw Error('Production requires HTTPS APP_ORIGIN.');
   const q=(sql,...args)=>db.prepare(sql).get(...args);
@@ -42,7 +43,7 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
   function auth(req){const raw=getCookie(req);if(!raw)return null;return q('SELECT m.id,m.org,m.name,m.email,m.role,i.name institute,i.slug,s.csrf,s.hash session FROM sessions s JOIN members m ON s.org=m.org AND s.member=m.id JOIN institutes i ON m.org=i.id WHERE s.hash=? AND s.expires>? AND m.active=1',digest(raw),now());}
   function profile(m){return {id:m.id,name:m.name,email:m.email,role:m.role,institute:m.institute,slug:m.slug,csrf:m.csrf}}
   function cookie(res,value,age){res.setHeader('Set-Cookie','bx_session='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+age+(secureCookie?'; Secure':''));}
-  function session(res,m,req){const old=getCookie(req);const raw=token();const csrf=token();transaction(db,()=>{run('DELETE FROM sessions WHERE expires<=?',now());if(old)run('DELETE FROM sessions WHERE hash=?',digest(old));run('INSERT INTO sessions VALUES(?,?,?,?,?)',digest(raw),m.org,m.id,csrf,now()+TEN_HOURS);});cookie(res,raw,TEN_HOURS/1000);return {...profile(m),csrf}}
+  function session(res,m,req){const old=getCookie(req);const raw=token();const csrf=token();transaction(db,()=>{const fresh=q('SELECT password,active,auth_version FROM members WHERE org=? AND id=?',m.org,m.id);if(!fresh?.active||fresh.password!==m.password||fresh.auth_version!==m.auth_version)fail(401,'Incorrect institute, email or password.');run('DELETE FROM sessions WHERE expires<=?',now());if(old)run('DELETE FROM sessions WHERE hash=?',digest(old));run('INSERT INTO sessions VALUES(?,?,?,?,?)',digest(raw),m.org,m.id,csrf,now()+TEN_HOURS);});cookie(res,raw,TEN_HOURS/1000);return {...profile(m),csrf}}
   function audit(m,action,target){run('INSERT INTO audit(org,actor,action,target,created) VALUES(?,?,?,?,?)',m.org,m.id,action,target,now())}
   function problem(m,pid){const p=q('SELECT p.*,m.name owner_name FROM problems p JOIN members m ON m.org=p.org AND m.id=p.owner WHERE p.org=? AND p.id=?',m.org,pid);if(!p)fail(404,'Problem not found');return p;}
   function reviewer(m,p){return p.owner===m.id||m.role==='admin'||m.role==='faculty'}
@@ -58,14 +59,14 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
       if(!path.startsWith('/api/'))fail(404,'Not found');
       if(!['GET','POST'].includes(method))fail(405,'Method not allowed');
       if(method==='POST'&&req.headers.origin!==origin)fail(403,'Origin not allowed');
-      const m=auth(req);
-      async function authenticatedBody(){const data=await body(req);if(!auth(req))fail(401,'Sign in required.');return data;}
+      let m=auth(req);
+      async function authenticatedBody(){const data=await body(req);const fresh=auth(req);if(!fresh||fresh.session!==m.session||fresh.org!==m.org||fresh.id!==m.id||fresh.role!==m.role||fresh.csrf!==m.csrf)fail(401,'Sign in required.');m=fresh;return data;}
       if(method==='POST'&&path==='/api/login'){
         limit('login-ip:'+req.socket.remoteAddress,100,600000);
         const b=await body(req),e=email(b.email),pw=password(b.password),slug=str(b.institute,'institute code',2,80).toLowerCase();
         limit('login-account:'+slug+':'+digest(e),8,600000);
         const member=q('SELECT m.*,i.name institute,i.slug FROM members m JOIN institutes i ON m.org=i.id WHERE m.email=? AND i.slug=? AND m.active=1',e,slug);
-        const match=await passwordJob(()=>verifyPassword(pw,member?.password||dummyHash));
+        const match=await passwordJob(()=>verifyLogin(pw,member?.password||dummyHash));
         if(!member||!match)fail(401,'Incorrect institute, email or password.');
         return json(res,200,session(res,member,req));
       }
@@ -78,6 +79,23 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
         transaction(db,()=>{const changed=run('UPDATE invites SET used=1 WHERE hash=? AND used=0 AND expires>?',digest(raw),now());if(changed.changes!==1)fail(400,'Invite is invalid or expired.');if(q('SELECT 1 FROM members WHERE org=? AND email=?',inv.org,inv.email))fail(409,'Account already exists.');run('INSERT INTO members(id,org,email,name,role,password) VALUES(?,?,?,?,?,?)',mid,inv.org,inv.email,name,inv.role,pass);});
         const member=q('SELECT m.*,i.name institute,i.slug FROM members m JOIN institutes i ON m.org=i.id WHERE m.id=?',mid);
         return json(res,201,session(res,member,req));
+      }
+      if(method==='POST'&&path==='/api/recover'){
+        limit('recover-ip:'+req.socket.remoteAddress,40,600000);
+        const b=await body(req),raw=str(b.code,'recovery code',43,43),next=password(b.password),hash=digest(raw);
+        limit('recover-code:'+hash,5,600000);
+        const rec=q('SELECT r.*,m.password FROM recovery r JOIN members m ON m.org=r.org AND m.id=r.member WHERE r.hash=? AND r.expires>? AND m.active=1 AND m.role!=\'admin\'',hash,now());
+        if(!rec)fail(400,'Recovery code is invalid or expired.');
+        const ph=await passwordJob(()=>passwordHash(next));
+        transaction(db,()=>{
+          const current=q('SELECT r.*,m.password FROM recovery r JOIN members m ON m.org=r.org AND m.id=r.member WHERE r.hash=? AND r.expires>? AND m.active=1 AND m.role!=\'admin\'',hash,now());
+          if(!current||current.password!==rec.password)fail(400,'Recovery code is invalid or expired.');
+          run('UPDATE members SET password=?,auth_version=auth_version+1 WHERE org=? AND id=?',ph,rec.org,rec.member);
+          run('DELETE FROM recovery WHERE org=? AND member=?',rec.org,rec.member);
+          run('DELETE FROM sessions WHERE org=? AND member=?',rec.org,rec.member);
+          audit({org:rec.org,id:rec.member},'password.recovered',rec.member);
+        });
+        cookie(res,'',0);return json(res,200,{ok:true});
       }
       if(!m)fail(401,'Sign in required.');
       if(method==='POST'){
@@ -93,7 +111,7 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
         if(!stored||!await passwordJob(()=>verifyPassword(current,stored.password)))fail(403,'Current password is incorrect.');
         if(current===next)fail(400,'Choose a different password.');
         const ph=await passwordJob(()=>passwordHash(next));
-        transaction(db,()=>{const result=run('UPDATE members SET password=? WHERE org=? AND id=? AND password=? AND active=1',ph,m.org,m.id,stored.password);if(result.changes!==1)fail(409,'Account changed. Please sign in again.');run('DELETE FROM sessions WHERE org=? AND member=?',m.org,m.id);audit(m,'password.changed',m.id);});
+        transaction(db,()=>{if(!auth(req))fail(401,'Sign in required.');const result=run('UPDATE members SET password=?,auth_version=auth_version+1 WHERE org=? AND id=? AND password=? AND active=1',ph,m.org,m.id,stored.password);if(result.changes!==1)fail(409,'Account changed. Please sign in again.');run('DELETE FROM sessions WHERE org=? AND member=?',m.org,m.id);run('DELETE FROM recovery WHERE org=? AND member=?',m.org,m.id);audit(m,'password.changed',m.id);});
         cookie(res,'',0);return json(res,200,{ok:true});
       }
       if(method==='GET'&&path==='/api/admin/members'){
@@ -107,8 +125,42 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
         const b=await authenticatedBody();if(typeof b.active!=='boolean')fail(400,'Invalid member state');
         const target=q('SELECT id,role FROM members WHERE org=? AND id=?',m.org,memberMatch[1]);if(!target)fail(404,'Member not found');
         if(target.role==='admin')fail(403,'Administrator accounts require operator management.');
-        transaction(db,()=>{run('UPDATE members SET active=? WHERE org=? AND id=?',Number(b.active),m.org,target.id);if(!b.active)run('DELETE FROM sessions WHERE org=? AND member=?',m.org,target.id);audit(m,b.active?'member.reactivated':'member.suspended',target.id)});
+        transaction(db,()=>{run('UPDATE members SET active=?,auth_version=auth_version+1 WHERE org=? AND id=?',Number(b.active),m.org,target.id);if(!b.active){run('DELETE FROM sessions WHERE org=? AND member=?',m.org,target.id);run('DELETE FROM recovery WHERE org=? AND member=?',m.org,target.id);}audit(m,b.active?'member.reactivated':'member.suspended',target.id)});
         return json(res,200,{ok:true});
+      }
+      const recoveryMatch=path.match(/^\/api\/admin\/members\/([a-f0-9-]{36})\/recovery$/);
+      if(method==='POST'&&recoveryMatch){
+        if(m.role!=='admin')fail(403,'Admin permission required.');
+        await authenticatedBody();
+        const target=q("SELECT id FROM members WHERE org=? AND id=? AND active=1 AND role!='admin'",m.org,recoveryMatch[1]);
+        if(!target)fail(404,'Eligible member not found');
+        limit('recovery-issue:'+m.id,15,600000);
+        const raw=token(),expires=now()+30*60000;
+        transaction(db,()=>{run('DELETE FROM recovery WHERE org=? AND member=?',m.org,target.id);run('DELETE FROM recovery WHERE expires<=?',now());run('INSERT INTO recovery VALUES(?,?,?,?)',digest(raw),m.org,target.id,expires);audit(m,'recovery.issued',target.id)});
+        return json(res,201,{code:raw,expires});
+      }
+      if(method==='GET'&&path==='/api/profile'){
+        return json(res,200,q('SELECT bio,skills,portfolio FROM developer_profiles WHERE org=? AND member=?',m.org,m.id)||{bio:'',skills:'',portfolio:''});
+      }
+      if(method==='POST'&&path==='/api/profile'){
+        const b=await authenticatedBody();
+        if(m.role!=='student')fail(403,'Student permission required.');
+        const bio=str(b.bio??'','bio',0,500),skills=str(b.skills??'','skills',0,200),portfolio=b.portfolio?link(b.portfolio):'';
+        transaction(db,()=>{run('INSERT INTO developer_profiles VALUES(?,?,?,?,?) ON CONFLICT(org,member) DO UPDATE SET bio=excluded.bio,skills=excluded.skills,portfolio=excluded.portfolio',m.org,m.id,bio,skills,portfolio);audit(m,'profile.updated',m.id)});
+        return json(res,200,{ok:true});
+      }
+      if(method==='GET'&&path==='/api/projects'){
+        return json(res,200,{items:list("SELECT p.*,m.name owner_name,(SELECT count(*) FROM milestones ms WHERE ms.org=p.org AND ms.problem=p.id) milestone_total,(SELECT count(*) FROM milestones ms WHERE ms.org=p.org AND ms.problem=p.id AND ms.done=1) milestone_done FROM problems p JOIN members m ON m.org=p.org AND m.id=p.owner WHERE p.org=? AND (p.owner=? OR EXISTS(SELECT 1 FROM applications a WHERE a.org=p.org AND a.problem=p.id AND a.member=? AND a.status='accepted')) ORDER BY p.created DESC LIMIT 100",m.org,m.id,m.id)});
+      }
+      if(method==='GET'&&path==='/api/reports'){
+        if(!['admin','faculty'].includes(m.role))fail(403,'Faculty or admin permission required.');
+        return json(res,200,{
+          categories:list("SELECT category,count(*) total,count(CASE WHEN status='published' THEN 1 END) published FROM problems WHERE org=? GROUP BY category ORDER BY category",m.org),
+          reviewTotal:q("SELECT count(*) total FROM problems WHERE org=? AND status='review'",m.org).total,
+          reviewQueue:list("SELECT p.id,p.title,p.category,p.status,p.created,m.name owner_name FROM problems p JOIN members m ON m.org=p.org AND m.id=p.owner WHERE p.org=? AND p.status='review' ORDER BY p.created LIMIT 100",m.org),
+          contributors:q("SELECT count(DISTINCT a.member) total FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member WHERE a.org=? AND a.status='accepted' AND m.active=1",m.org).total,
+          milestoneCounts:q("SELECT count(*) total,count(CASE WHEN done=1 THEN 1 END) done FROM milestones WHERE org=?",m.org)
+        });
       }
       if(method==='GET'&&path==='/api/overview'){
         const counts=q("SELECT count(*) total,count(CASE WHEN status='open' THEN 1 END) open,count(CASE WHEN status='building' THEN 1 END) building,count(CASE WHEN status='review' THEN 1 END) review,count(CASE WHEN status='published' THEN 1 END) published FROM problems WHERE org=?",m.org);
@@ -124,36 +176,62 @@ export function createApp({db,origin,secureCookie=false,now=Date.now}){
       }
       if(method==='POST'&&path==='/api/problems'){
         const b=await authenticatedBody(),pid=id();
-        const values=[pid,m.org,m.id,str(b.title,'title',5,120),str(b.description,'description',20,4000),choice(b.category,categories,'category'),now()];
-        transaction(db,()=>{run('INSERT INTO problems(id,org,owner,title,description,category,created) VALUES(?,?,?,?,?,?,?)',...values);audit(m,'problem.created',pid)});
+        const values=[pid,m.org,m.id,str(b.title,'title',5,120),str(b.description,'description',20,4000),choice(b.category,categories,'category'),now(),integer(b.teamSize??1,'team size',1,6)];
+        transaction(db,()=>{run('INSERT INTO problems(id,org,owner,title,description,category,created,team_size) VALUES(?,?,?,?,?,?,?,?)',...values);audit(m,'problem.created',pid)});
         return json(res,201,{id:pid});
       }
-      const match=path.match(/^\/api\/problems\/([a-f0-9-]{36})(?:\/(apply|applications|submit|review)(?:\/([a-f0-9-]{36}))?)?$/);
+      const match=path.match(/^\/api\/problems\/([a-f0-9-]{36})(?:\/(apply|applications|submit|review|milestones|remove)(?:\/([a-f0-9-]{36}))?)?$/);
       if(match){
         const payload=method==='POST'?await authenticatedBody():null;
         const [,pid,action,child]=match,p=problem(m,pid),canReview=reviewer(m,p);
         const my=q('SELECT * FROM applications WHERE org=? AND problem=? AND member=?',m.org,pid,m.id);
+        const isBuilder=my?.status==='accepted';
+        const team=list("SELECT a.member id, m.name,m.active FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member WHERE a.org=? AND a.problem=? AND a.status='accepted' ORDER BY a.created,a.id",m.org,pid);
+        const accepting=['open','building'].includes(p.status)&&team.length<p.team_size;
+        const milestones=(isBuilder||canReview)?list('SELECT id,title,done,created FROM milestones WHERE org=? AND problem=? ORDER BY created,id',m.org,pid):[];
         if(method==='GET'&&!action){
-          const apps=canReview?list('SELECT a.id,a.member,a.note,a.status,a.created,m.name member_name FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member WHERE a.org=? AND a.problem=? ORDER BY a.created',m.org,pid):[];
-          const solutions=list("SELECT s.*,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.problem=? AND (s.status='approved' OR s.author=? OR ?=1) ORDER BY s.created DESC",m.org,pid,m.id,Number(canReview));
-          return json(res,200,{problem:p,application:my||null,applications:apps,solutions,canReview});
+          const apps=canReview?list('SELECT a.id,a.member,a.note,a.status,a.created,m.name member_name,m.active,dp.bio,dp.skills,dp.portfolio FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member LEFT JOIN developer_profiles dp ON dp.org=a.org AND dp.member=a.member WHERE a.org=? AND a.problem=? ORDER BY a.created',m.org,pid):[];
+          const solutions=list("SELECT s.*,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.problem=? AND (s.status='approved' OR s.author=? OR ?=1) ORDER BY s.created DESC",m.org,pid,m.id,Number(canReview||isBuilder));
+          return json(res,200,{problem:p,application:my||null,applications:apps,solutions,canReview,team,accepting,milestones});
         }
-        if(method==='POST'&&action==='apply'&&!child){const b=payload;if(m.role!=='student'||p.owner===m.id)fail(403,'Only other students can apply.');if(p.status!=='open')fail(409,'Applications are closed.');if(my)fail(409,'Already applied.');const aid=id();transaction(db,()=>{run('INSERT INTO applications(id,org,problem,member,note,created) VALUES(?,?,?,?,?,?)',aid,m.org,pid,m.id,str(b.note,'proposal',10,1000),now());audit(m,'application.created',aid)});return json(res,201,{id:aid});}
+        if(method==='POST'&&action==='apply'&&!child){const b=payload;if(m.role!=='student'||p.owner===m.id)fail(403,'Only other students can apply.');if(!accepting)fail(409,'Applications are closed.');if(my&&my.status!=='declined')fail(409,'Already applied.');const aid=my?.id||id(),note=str(b.note,'proposal',10,1000);transaction(db,()=>{if(my)run("UPDATE applications SET status='pending',note=?,created=? WHERE org=? AND id=?",note,now(),m.org,aid);else run('INSERT INTO applications(id,org,problem,member,note,created) VALUES(?,?,?,?,?,?)',aid,m.org,pid,m.id,note,now());audit(m,'application.created',aid)});return json(res,201,{id:aid});}
         if(method==='POST'&&action==='applications'&&child){
           if(!canReview)fail(403,'Review permission required.');const b=payload,decision=choice(b.decision,['accepted','declined'],'decision');
-          if(p.status!=='open')fail(409,'Applications are closed.');
-          const a=q('SELECT * FROM applications WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!a)fail(404,'Application not found');if(a.status!=='pending'||a.member===m.id)fail(409,'Application cannot be reviewed.');
-          transaction(db,()=>{run('UPDATE applications SET status=? WHERE org=? AND id=?',decision,m.org,child);if(decision==='accepted'){run("UPDATE problems SET status='building' WHERE org=? AND id=?",m.org,pid);run("UPDATE applications SET status='declined' WHERE org=? AND problem=? AND status='pending'",m.org,pid);}audit(m,'application.'+decision,child)});return json(res,200,{ok:true});
+          if(!accepting)fail(409,'Applications are closed.');
+          const a=q('SELECT * FROM applications WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!a)fail(404,'Application not found');if(a.status!=='pending'||a.member===m.id||!q('SELECT 1 FROM members WHERE org=? AND id=? AND active=1',m.org,a.member))fail(409,'Application cannot be reviewed.');
+          transaction(db,()=>{run('UPDATE applications SET status=? WHERE org=? AND id=?',decision,m.org,child);if(decision==='accepted'){run("UPDATE problems SET status='building' WHERE org=? AND id=?",m.org,pid);if(team.length+1>=p.team_size)run("UPDATE applications SET status='declined' WHERE org=? AND problem=? AND status='pending'",m.org,pid);}audit(m,'application.'+decision,child)});return json(res,200,{ok:true});
+        }
+        if(method==='POST'&&action==='remove'&&child){
+          if(!canReview)fail(403,'Review permission required.');
+          if(p.status!=='building')fail(409,'Team changes require a project in development.');
+          const a=q("SELECT id,member FROM applications WHERE org=? AND problem=? AND id=? AND status='accepted'",m.org,pid,child);
+          if(!a)fail(404,'Team application not found');
+          transaction(db,()=>{run("UPDATE applications SET status='declined' WHERE org=? AND problem=? AND id=?",m.org,pid,child);if(team.length===1)run("UPDATE problems SET status='open' WHERE org=? AND id=?",m.org,pid);audit(m,'team.member_removed',child)});
+          return json(res,200,{ok:true});
+        }
+        if(method==='POST'&&action==='milestones'){
+          if(!isBuilder)fail(403,'Accepted builder required.');
+          if(p.status!=='building')fail(409,'Project is not in development.');
+          if(!child){
+            if(milestones.length>=30)fail(409,'Maximum 30 milestones.');
+            const mid=id(),title=str(payload.title,'milestone',3,120);
+            transaction(db,()=>{run('INSERT INTO milestones(id,org,problem,author,title,created) VALUES(?,?,?,?,?,?)',mid,m.org,pid,m.id,title,now());audit(m,'milestone.created',mid)});
+            return json(res,201,{id:mid});
+          }
+          if(typeof payload.done!=='boolean')fail(400,'Invalid milestone state');
+          if(!milestones.some(x=>x.id===child))fail(404,'Milestone not found');
+          transaction(db,()=>{run('UPDATE milestones SET done=? WHERE org=? AND problem=? AND id=?',Number(payload.done),m.org,pid,child);audit(m,payload.done?'milestone.completed':'milestone.reopened',child)});
+          return json(res,200,{ok:true});
         }
         if(method==='POST'&&action==='submit'&&!child){
           if(my?.status!=='accepted')fail(403,'Accepted builder required.');const b=payload;
-          if(p.status!=='building')fail(409,'Problem is not accepting submissions.');const sid=id();
+          if(p.status!=='building')fail(409,'Problem is not accepting submissions.');if(milestones.some(x=>!x.done))fail(409,'Complete all milestones before submission.');const sid=id();
           const values=[sid,m.org,pid,m.id,str(b.title,'tool title',5,120),str(b.description,'tool description',20,3000),link(b.url),now()];
           transaction(db,()=>{run('INSERT INTO solutions(id,org,problem,author,title,description,url,created) VALUES(?,?,?,?,?,?,?,?)',...values);run("UPDATE problems SET status='review' WHERE org=? AND id=?",m.org,pid);audit(m,'solution.submitted',sid)});return json(res,201,{id:sid});
         }
         if(method==='POST'&&action==='review'&&child){
           if(!canReview)fail(403,'Review permission required.');const b=payload,decision=choice(b.decision,['approved','changes_requested'],'decision');
-          const s=q('SELECT * FROM solutions WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!s)fail(404,'Solution not found');if(s.author===m.id)fail(403,'Self-review is not allowed.');if(s.status!=='review'||p.status!=='review')fail(409,'Solution is not awaiting review.');
+          const s=q('SELECT * FROM solutions WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!s)fail(404,'Solution not found');if(s.author===m.id||isBuilder)fail(403,'Self-review is not allowed.');if(s.status!=='review'||p.status!=='review')fail(409,'Solution is not awaiting review.');
           const feedback=str(b.feedback??'','feedback',decision==='changes_requested'?10:0,1000);
           transaction(db,()=>{run('UPDATE solutions SET status=?,feedback=? WHERE org=? AND id=?',decision,feedback,m.org,child);run('UPDATE problems SET status=? WHERE org=? AND id=?',decision==='approved'?'published':'building',m.org,pid);audit(m,'solution.'+decision,child)});return json(res,200,{ok:true});
         }

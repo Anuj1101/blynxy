@@ -36,7 +36,19 @@ export function openDb(path='data/blynx.sqlite') {
     CREATE INDEX IF NOT EXISTS solution_listing ON solutions(org,problem);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,org TEXT NOT NULL REFERENCES institutes(id),actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL,created INTEGER NOT NULL,FOREIGN KEY(org,actor) REFERENCES members(org,id));
     CREATE INDEX IF NOT EXISTS audit_listing ON audit(org,created DESC);
+    CREATE TABLE IF NOT EXISTS recovery(hash TEXT PRIMARY KEY,org TEXT NOT NULL,member TEXT NOT NULL,expires INTEGER NOT NULL,FOREIGN KEY(org,member) REFERENCES members(org,id));
+    CREATE INDEX IF NOT EXISTS recovery_member ON recovery(org,member);
+    CREATE TABLE IF NOT EXISTS milestones(id TEXT PRIMARY KEY,org TEXT NOT NULL,problem TEXT NOT NULL,author TEXT NOT NULL,title TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0,1)),created INTEGER NOT NULL,FOREIGN KEY(org,problem) REFERENCES problems(org,id),FOREIGN KEY(org,author) REFERENCES members(org,id));
+    CREATE INDEX IF NOT EXISTS milestone_listing ON milestones(org,problem,created);
+    CREATE TABLE IF NOT EXISTS developer_profiles(org TEXT NOT NULL,member TEXT NOT NULL,bio TEXT NOT NULL,skills TEXT NOT NULL,portfolio TEXT NOT NULL,PRIMARY KEY(org,member),FOREIGN KEY(org,member) REFERENCES members(org,id));
   `);
+  // Idempotent migration for existing single-builder databases.
+  transaction(db,()=>{
+    if(!db.prepare('PRAGMA table_info(problems)').all().some(c=>c.name==='team_size')){
+      db.exec('ALTER TABLE problems ADD COLUMN team_size INTEGER NOT NULL DEFAULT 1 CHECK(team_size BETWEEN 1 AND 6)');
+    }
+    if(!db.prepare('PRAGMA table_info(members)').all().some(c=>c.name==='auth_version'))db.exec('ALTER TABLE members ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0');
+  });
   return db;
 }
 export function transaction(db, fn){

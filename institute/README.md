@@ -8,7 +8,7 @@ npm test
 npm run demo
 npm start
 ```
-Open http://127.0.0.1:3000. The demo command creates a **synthetic** institute, two example accounts with a freshly generated password printed locally, and three problem examples. Use the displayed credentials. Run demo only once per database. Delete a disposable demo database before regenerating. The demo password and database must never be published.
+Open http://127.0.0.1:3000. The demo command creates a **synthetic** institute, four example accounts with a freshly generated password printed locally, and three problem examples including a sample project team. Use the displayed credentials. Run demo only once per database. Delete a disposable demo database before regenerating. The demo password and database must never be published.
 
 For an empty real workspace, provision an administrator instead: inject the following environment variables securely (do not commit or paste passwords into shell history):
 
@@ -22,10 +22,12 @@ Run `npm run bootstrap` against the intended database before starting the servic
 
 ## Workflow
 1. Admin provisions faculty and student users through 48-hour single-use invite codes, shared via a verified private channel. Invite acceptance binds the email and role from the server-side invitation, not client data.
-2. An authenticated member posts a campus problem. Students other than the requester can apply. The requester, faculty or an admin selects exactly one builder; concurrent approvals cannot select two.
-3. The accepted builder submits a description and HTTPS URL. Reviewers can request changes or approve the submission. The author cannot approve their own submission.
+2. An authenticated member posts a campus problem. Students other than the requester can apply. The requester, faculty or an admin selects up to the configured team capacity (1–6, default 1). Approvals cannot overfill the team, and reviewers can remove members while development is open. Students may reapply after being declined if slots are available.
+3. Accepted builders share a milestone checklist, and any accepted builder may submit a description and HTTPS URL once all created milestones are complete. Reviewers can request changes or approve the submission. Neither the author nor other accepted builders can approve the team’s submission.
 4. Approved solutions appear only in that institute's private tool library. External tools are links, not hosted or security-certified products.
-5. Admin can generate invitations, suspend/reactivate members (with session revocation) and inspect recent workflow audit events. Users may change their passwords, revoking all sessions.
+5. Admin can generate invitations, suspend/reactivate members (with session revocation) and inspect recent workflow audit events. Users may change their passwords, revoking all sessions. Student/faculty account recovery requires the institute administrator to verify identity privately and issue a 30-minute single-use code. Administrator account recovery is operator-only.
+
+6. Students maintain a short developer profile visible to their application reviewers. My projects tracks submitted and accepted work; faculty/admin reports show category-level outcomes, contributors, milestones and pending reviews. Reports are not evidence of adoption outside Blynx.
 
 ## Architecture and safety
 Zero third-party runtime dependencies; Node HTTP, SQLite (Node 24 built-in), same-origin browser UI. Tenant keys included in queries and composite foreign keys; tenant/role/owner fields never supplied by clients. Scrypt password hashing, opaque DB-hashed sessions, explicit origin and CSRF checks, HTTP-only SameSite cookies, production Secure flag, bounded JSON and user input, prepared SQL, restrictive CSP, no user content inserted as HTML. Authentication is local and invite-only. No production or demo secrets in code.
@@ -41,10 +43,20 @@ The first version targets a **single-instance institute pilot**, not a horizonta
 - Liveness: GET `/healthz`.
 - Use HTTPS at the reverse proxy; no direct public HTTP access. Provision persistent storage, then bootstrap using securely injected administrator credentials. Never deploy synthetic accounts.
 - Limit processes/requests at the edge, configure monitored logs without credentials, restrict disk and backup access, test restore, ensure an upgrade/rollback plan. Do not blindly deploy to Render free ephemeral storage.
-- Database backup: stop writes and back up with a SQLite-supported online backup operation, not a raw copy of a live WAL database. Encrypt backup storage and test restoration to an isolated test instance.
+- Backup and restore: use the tested SQLite online backup and isolated restore tooling below; do not copy a live WAL database manually.
 - Use dedicated service accounts and least-privilege operator access. Set up alerts and incident response. See PRODUCTION_CHECKLIST.md.
+
+## Operations: backup, isolated restore, administrator recovery
+All commands run in the institute directory on an operator-controlled host. Never expose the database, generated codes, or administrative environment variables to clients. Use private directories and securely injected credentials; do not commit or paste credentials into shell history.
+
+- **Backup:** set `DATABASE_PATH` to the live database and `BACKUP_DIRECTORY` to an existing private backup directory. Run `npm run backup`. The online SQLite backup captures committed WAL data, creates a fresh private folder, and runs integrity and foreign-key checks. Off-host encrypted storage, retention, scheduling, and monitoring are operator responsibilities.
+- **Restore drill:** set `BACKUP_PATH` to a verified backup and `RESTORE_DIRECTORY` to an existing private directory. Run `npm run restore`. It restores into a new folder, invalidates sessions, invites and recovery codes, and checks integrity. It never overwrites the running DB. Smoke-test a local isolated instance using the printed path. Only after authorization, stop the live instance, preserve the current DB, switch the configured database path, restart and monitor. Restoring older data can also restore outdated membership/password state; revalidate accounts and rotate credentials as necessary before live access.
+- **Recover an administrator:** stop the service, set `DATABASE_PATH`, exact `INSTITUTE_SLUG`, `ADMIN_EMAIL`, and securely injected new `ADMIN_PASSWORD`, then run `npm run recover-admin`. It resets only an active matching admin, revokes sessions, increments the authentication version, and records an operator recovery event. Restart the service after verifying the operator's authority and identity.
+- Upgrade: back up first; startup applies idempotent migrations for team capacity and authentication version. Legacy problems retain capacity 1. No existing tables are dropped by the migration. Verify in the isolated restore before using a real database.
 
 ## Verification
 `npm test` runs integration tests for authentication, login failure, cookie flags, origin/CSRF, tenant boundary and foreign keys, invite replay/expiry and privilege escalation, application authorization and concurrent approval, solution validation, revision and publishing, auditing, member suspension, password change, logout and session expiry.
+
+The expanded suite also checks simultaneous team selection, milestone and report permissions, password recovery replay/expiry, authentication race resistance, legacy-schema migration, online backup, isolated restore and administrator recovery. The current local environment lacks a functioning browser executable, so responsive CSS and semantic labels have been reviewed but real-browser visual/accessibility testing remains a release gate.
 
 The app has no payment integration, public registration, public tool publishing, file uploads, arbitrary script execution, emails, or fake live metrics.
