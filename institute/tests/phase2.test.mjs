@@ -11,6 +11,8 @@ import {createBackup,restoreBackup,verifyDatabase,resetAdmin} from '../operation
 
 let server, db, origin, admin, outsider, faculty, builder1, builder2, stranger, ids={}, clock=Date.now(), gate=null;
 const pw=token();
+const passing={functionality:'meets',security:'meets',usability:'meets',maintainability:'meets',documentation:'meets'};
+const approval={decision:'approved',feedback:'All criteria have been checked.',scorecard:passing};
 async function call(path,user,data,override={}){
  const r=await fetch(origin+'/api/'+path,{method:data===undefined?'GET':'POST',headers:{...(data===undefined?{}:{'Content-Type':'application/json',Origin:origin}),...(user?{Cookie:user.cookie,'X-CSRF-Token':user.csrf}:{}),...override},...(data===undefined?{}:{body:JSON.stringify(data)})});
  return {status:r.status,data:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]};
@@ -100,23 +102,53 @@ test('multi-builder workflow, milestone authorization, team capacity, review and
  assert.equal((await call(p+'/applications/'+reapplied.data.id,admin,{decision:'accepted'})).status,200);
  assert.equal((await call(p+'/milestones',unaccepted,{title:'Unauthorized'})).status,403);
  assert.equal((await call(p+'/milestones',outsider,{title:'Unauthorized'})).status,404);
- const ms=await call(p+'/milestones',builder1,{title:'Build API'});assert.equal(ms.status,201);
+ assert.equal((await call(p+'/milestones',builder1,{title:'Build API',dueOn:'2027-02-30'})).status,400);
+ assert.equal((await call(p+'/milestones',builder1,{title:'Build API',description:'X'.repeat(1001)})).status,400);
+ const ms=await call(p+'/milestones',builder1,{title:'Build API',description:'Implement and test campus endpoints.',dueOn:'2027-01-15',org:'beta',author:outsider.id});assert.equal(ms.status,201);
+ const mp=p+'/milestones/'+ms.data.id;
+ const saved=(await call(p,admin)).data.milestones[0];
+ assert.equal(saved.description,'Implement and test campus endpoints.');assert.equal(saved.due_on,'2027-01-15');assert.equal(saved.author_name,'builder1');
+ assert.equal((await call(mp,unaccepted,{done:false,blocker:'Cannot edit'})).status,403);
+ assert.equal((await call(mp,outsider,{done:false,blocker:'Cannot edit'})).status,404);
+ assert.equal((await call(mp,teammate,{done:false,blocker:'Waiting for test data.',dueOn:'2027-01-16'})).status,200);
+ assert.equal((await call(p,admin)).data.milestones[0].blocker,'Waiting for test data.');
+ assert.equal((await call(mp,teammate,{done:true,blocker:'Still blocked'})).status,400);
  assert.equal((await call(p,unaccepted)).data.milestones.length,0);
  assert.equal((await call(p,teammate)).data.milestones.length,1);
  assert.equal((await call(p+'/milestones/'+ms.data.id,teammate,{done:'true'})).status,400);
  const submission={title:'Campus project',description:'Useful tool for campus operations.',url:'https://example.test/'};
  assert.equal((await call(p+'/submit',builder1,submission)).status,409);
- assert.equal((await call(p+'/milestones/'+ms.data.id,teammate,{done:true})).status,200);
+ assert.equal((await call(p+'/milestones/'+ms.data.id,teammate,{done:true})).status,400);
+ assert.equal((await call(p+'/milestones/'+ms.data.id,teammate,{done:true,blocker:''})).status,200);
  assert.equal((await call('projects',teammate)).data.items[0].milestone_done,1);
  assert.equal((await call('projects',unaccepted)).data.items.length,0);
  const submitted=await call(p+'/submit',builder1,submission);assert.equal(submitted.status,201);
+ assert.equal((await call(p,admin)).data.reviewCriteria.length,5);
+ assert.equal((await call(p,admin)).data.milestones[0].blocker,'');
+ assert.equal((await call(mp,teammate,{done:false})).status,409);
  assert.equal((await call(p,teammate)).data.solutions.length,1);
  assert.equal((await call(p,unaccepted)).data.solutions.length,0);
  assert.equal((await call('reports',builder1)).status,403);
  const reports=await call('reports',faculty);assert.equal(reports.status,200);assert.equal(reports.data.reviewTotal,1);assert.equal(reports.data.contributors,2);
  assert.equal((await call('reports',outsider)).data.reviewTotal,0);
- assert.equal((await call(p+'/review/'+submitted.data.id,teammate,{decision:'approved'})).status,403);
- assert.equal((await call(p+'/review/'+submitted.data.id,faculty,{decision:'approved'})).status,200);
+ assert.equal((await call(p+'/review/'+submitted.data.id,teammate,approval)).status,403);
+ const rp=p+'/review/'+submitted.data.id;
+ assert.equal((await call(rp,faculty,{decision:'approved',feedback:'All criteria checked.'})).status,400);
+ assert.equal((await call(rp,faculty,{...approval,scorecard:{...passing,security:'revise'}})).status,400);
+ assert.equal((await call(rp,faculty,{...approval,scorecard:{...passing,evil:'meets'}})).status,400);
+ assert.equal((await call(rp,faculty,{...approval,scorecard:{...passing,security:'unknown'}})).status,400);
+ assert.equal((await call(rp,outsider,approval)).status,404);
+ assert.equal((await call(rp,faculty,{decision:'changes_requested',feedback:'Add accessibility tests before approval.',scorecard:{...passing,usability:'revise'}})).status,200);
+ const rev=(await call(p,teammate)).data.solutions.find(x=>x.id===submitted.data.id);
+ assert.equal(rev.scorecard.usability,'revise');assert.equal(rev.status,'changes_requested');assert.equal(rev.reviewed_at,clock);
+ assert.equal((await call('tools',teammate)).data.items.length,0);
+ const resub=await call(p+'/submit',builder1,submission);assert.equal(resub.status,201);
+ assert.equal((await call(p+'/review/'+resub.data.id,faculty,approval)).status,200);
+ const reviewed=(await call(p,admin)).data.solutions.find(x=>x.id===resub.data.id);
+ assert.deepEqual(reviewed.scorecard,passing);
+ const publicListing=(await call(p,unaccepted)).data.solutions;
+ assert.equal(publicListing.length,1);assert.equal(publicListing[0].assessmentVisible,false);assert.equal(publicListing[0].scorecard,null);assert.equal(publicListing[0].feedback,'');
+ assert.equal((await call(rp,faculty,approval)).status,409);
  assert.equal((await call('tools',builder2)).data.items.length,1);
  assert.equal((await call(p+'/milestones/'+ms.data.id,teammate,{done:false})).status,409);
 });
@@ -143,4 +175,25 @@ test('legacy migration, online WAL backup, isolated restore and operator recover
   try{assert.equal(clean.prepare('SELECT count(*) n FROM sessions').get().n,0);assert.equal(clean.prepare('SELECT count(*) n FROM problems').get().n,1);assert.ok(verifyDatabase(cleanPath));}finally{clean.close();}
   await assert.rejects(resetAdmin({database:path,slug:'wrong',email:'admin@example.test',password:next}),/No eligible/);
  }finally{restored?.close();live?.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('v0.3 additive migration preserves legacy milestone and solution rows',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'blynx-v03-')), file=join(dir,'legacy.sqlite');
+ try{
+  let legacy=openDb(file);
+  const mid=randomUUID(),pid=randomUUID(),ms=randomUUID(),sid=randomUUID();
+  legacy.prepare('INSERT INTO institutes VALUES(?,?,?)').run('old','Old demo','old');
+  legacy.prepare('INSERT INTO members(id,org,email,name,role,password) VALUES(?,?,?,?,?,?)').run(mid,'old','student@example.test','Synthetic student','student',await passwordHash(pw));
+  legacy.prepare('INSERT INTO problems(id,org,owner,title,description,category,created) VALUES(?,?,?,?,?,?,?)').run(pid,'old',mid,'Legacy problem','Legacy synthetic example.','Other',1);
+  legacy.prepare('INSERT INTO milestones(id,org,problem,author,title,done,created) VALUES(?,?,?,?,?,?,?)').run(ms,'old',pid,mid,'Legacy milestone',1,1);
+  legacy.prepare('INSERT INTO solutions(id,org,problem,author,title,description,url,status,feedback,created) VALUES(?,?,?,?,?,?,?,?,?,?)').run(sid,'old',pid,mid,'Legacy solution','Legacy synthetic example.','https://example.test','approved','Old feedback',1);
+  for(const [table,cols] of [['milestones',['description','due_on','blocker']],['solutions',['scorecard','reviewed_at']]])for(const col of cols)legacy.exec('ALTER TABLE '+table+' DROP COLUMN '+col);
+  legacy.close();legacy=openDb(file);
+  try{
+   const m=legacy.prepare('SELECT * FROM milestones WHERE id=?').get(ms),s=legacy.prepare('SELECT * FROM solutions WHERE id=?').get(sid);
+   assert.equal(m.done,1);assert.equal(m.title,'Legacy milestone');assert.equal(m.description,'');assert.equal(m.due_on,'');assert.equal(m.blocker,'');
+   assert.equal(s.feedback,'Old feedback');assert.equal(s.status,'approved');assert.equal(s.scorecard,'');assert.equal(s.reviewed_at,null);
+   assert.deepEqual(legacy.prepare('PRAGMA foreign_key_check').all(),[]);
+  }finally{legacy.close();}
+ }finally{rmSync(dir,{recursive:true,force:true});}
 });

@@ -7,6 +7,14 @@ import { openDb, token, digest, passwordHash, verifyPassword, transaction } from
 
 const categories=['Campus operations','Academics','Student life','Accessibility','Developer tools','Other'];
 const states=['open','building','review','published'];
+// Versioned review criteria. A decision records each criterion plus feedback, not a certification.
+const reviewCriteria=[
+  {key:'functionality',label:'Functionality',description:'Solves the posted problem and core workflows work.'},
+  {key:'security',label:'Security & privacy',description:'Access controls and data handling have been checked.'},
+  {key:'usability',label:'Usability & accessibility',description:'Clear, keyboard-friendly interface on relevant devices.'},
+  {key:'maintainability',label:'Maintainability',description:'Code, ownership and handover are understandable.'},
+  {key:'documentation',label:'Documentation',description:'Setup, usage, limitations and testing evidence are provided.'}
+];
 const TEN_HOURS=10*60*60*1000;
 const dummyHash='00000000000000000000000000000000:'+ '00'.repeat(64);
 const assets = new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']]].map(([k,[f,t]])=>[k,[readFileSync(new URL('./public/'+f,import.meta.url)),t]]));
@@ -19,6 +27,17 @@ const choice=(v,options,label)=>{if(!options.includes(v))fail(400,'Invalid '+lab
 const link=v=>{let u;try{u=new URL(str(v,'tool URL',8,2048));}catch{fail(400,'Invalid tool URL')};if(u.protocol!=='https:'||u.username||u.password||!u.hostname.includes('.'))fail(400,'Use a public HTTPS URL without credentials');return u.href};
 const id=()=>randomUUID();
 const integer=(v,label,min,max)=>{if(!Number.isInteger(v)||v<min||v>max)fail(400,'Invalid '+label);return v};
+const dueDate=v=>{
+  if(v==='')return '';
+  if(typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(v))fail(400,'Use a valid due date.');
+  const d=new Date(v+'T00:00:00.000Z');
+  if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==v||v<'2000-01-01'||v>'2100-12-31')fail(400,'Use a valid due date from 2000 to 2100.');
+  return v;
+};
+const scorecard=v=>{
+  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==reviewCriteria.length)fail(400,'Assess every review criterion.');
+  return Object.fromEntries(reviewCriteria.map(c=>[c.key,choice(v[c.key],['meets','revise','not_assessed'],c.label)]));
+};
 const getCookie=req=>{const raw=req.headers.cookie||'';const match=raw.match(/(?:^|;\s*)bx_session=([A-Za-z0-9_-]{43})(?:;|$)/);return match?.[1]};
 async function body(req){
   if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))fail(415,'Expected application/json');
@@ -188,11 +207,11 @@ export function createApp({db,origin,secureCookie=false,now=Date.now,verifyLogin
         const isBuilder=my?.status==='accepted';
         const team=list("SELECT a.member id, m.name,m.active FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member WHERE a.org=? AND a.problem=? AND a.status='accepted' ORDER BY a.created,a.id",m.org,pid);
         const accepting=['open','building'].includes(p.status)&&team.length<p.team_size;
-        const milestones=(isBuilder||canReview)?list('SELECT id,title,done,created FROM milestones WHERE org=? AND problem=? ORDER BY created,id',m.org,pid):[];
+        const milestones=(isBuilder||canReview)?list("SELECT ms.id,ms.title,ms.description,ms.due_on,ms.blocker,ms.done,ms.created,m.name author_name FROM milestones ms JOIN members m ON m.org=ms.org AND m.id=ms.author WHERE ms.org=? AND ms.problem=? ORDER BY CASE WHEN ms.done=1 THEN 1 ELSE 0 END,CASE WHEN ms.due_on='' THEN 1 ELSE 0 END,ms.due_on,ms.created,ms.id",m.org,pid):[];
         if(method==='GET'&&!action){
           const apps=canReview?list('SELECT a.id,a.member,a.note,a.status,a.created,m.name member_name,m.active,dp.bio,dp.skills,dp.portfolio FROM applications a JOIN members m ON m.org=a.org AND m.id=a.member LEFT JOIN developer_profiles dp ON dp.org=a.org AND dp.member=a.member WHERE a.org=? AND a.problem=? ORDER BY a.created',m.org,pid):[];
           const solutions=list("SELECT s.*,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.problem=? AND (s.status='approved' OR s.author=? OR ?=1) ORDER BY s.created DESC",m.org,pid,m.id,Number(canReview||isBuilder));
-          return json(res,200,{problem:p,application:my||null,applications:apps,solutions,canReview,team,accepting,milestones});
+          return json(res,200,{problem:p,application:my||null,applications:apps,solutions:solutions.map(s=>{const assessmentVisible=canReview||isBuilder||s.author===m.id;return {...s,assessmentVisible,feedback:assessmentVisible?s.feedback:'',scorecard:assessmentVisible&&s.scorecard?JSON.parse(s.scorecard):null}}),canReview,team,accepting,milestones,reviewCriteria});
         }
         if(method==='POST'&&action==='apply'&&!child){const b=payload;if(m.role!=='student'||p.owner===m.id)fail(403,'Only other students can apply.');if(!accepting)fail(409,'Applications are closed.');if(my&&my.status!=='declined')fail(409,'Already applied.');const aid=my?.id||id(),note=str(b.note,'proposal',10,1000);transaction(db,()=>{if(my)run("UPDATE applications SET status='pending',note=?,created=? WHERE org=? AND id=?",note,now(),m.org,aid);else run('INSERT INTO applications(id,org,problem,member,note,created) VALUES(?,?,?,?,?,?)',aid,m.org,pid,m.id,note,now());audit(m,'application.created',aid)});return json(res,201,{id:aid});}
         if(method==='POST'&&action==='applications'&&child){
@@ -214,13 +233,16 @@ export function createApp({db,origin,secureCookie=false,now=Date.now,verifyLogin
           if(p.status!=='building')fail(409,'Project is not in development.');
           if(!child){
             if(milestones.length>=30)fail(409,'Maximum 30 milestones.');
-            const mid=id(),title=str(payload.title,'milestone',3,120);
-            transaction(db,()=>{run('INSERT INTO milestones(id,org,problem,author,title,created) VALUES(?,?,?,?,?,?)',mid,m.org,pid,m.id,title,now());audit(m,'milestone.created',mid)});
+            const mid=id(),title=str(payload.title,'milestone',3,120),description=str(payload.description??'','deliverable',0,1000),due=dueDate(payload.dueOn??'');
+            transaction(db,()=>{run('INSERT INTO milestones(id,org,problem,author,title,created,description,due_on) VALUES(?,?,?,?,?,?,?,?)',mid,m.org,pid,m.id,title,now(),description,due);audit(m,'milestone.created',mid)});
             return json(res,201,{id:mid});
           }
+          const existing=milestones.find(x=>x.id===child);if(!existing)fail(404,'Milestone not found');
           if(typeof payload.done!=='boolean')fail(400,'Invalid milestone state');
-          if(!milestones.some(x=>x.id===child))fail(404,'Milestone not found');
-          transaction(db,()=>{run('UPDATE milestones SET done=? WHERE org=? AND problem=? AND id=?',Number(payload.done),m.org,pid,child);audit(m,payload.done?'milestone.completed':'milestone.reopened',child)});
+          const title=str(payload.title??existing.title,'milestone',3,120),description=str(payload.description??existing.description,'deliverable',0,1000),due=dueDate(payload.dueOn??existing.due_on);
+          const blocker=str(payload.blocker??existing.blocker,'blocker',0,500);
+          if(payload.done&&blocker)fail(400,'Resolve the blocker before marking a milestone complete.');
+          transaction(db,()=>{run('UPDATE milestones SET title=?,description=?,due_on=?,blocker=?,done=? WHERE org=? AND problem=? AND id=?',title,description,due,blocker,Number(payload.done),m.org,pid,child);audit(m,payload.done?'milestone.completed':blocker?'milestone.blocked':'milestone.updated',child)});
           return json(res,200,{ok:true});
         }
         if(method==='POST'&&action==='submit'&&!child){
@@ -232,8 +254,9 @@ export function createApp({db,origin,secureCookie=false,now=Date.now,verifyLogin
         if(method==='POST'&&action==='review'&&child){
           if(!canReview)fail(403,'Review permission required.');const b=payload,decision=choice(b.decision,['approved','changes_requested'],'decision');
           const s=q('SELECT * FROM solutions WHERE org=? AND problem=? AND id=?',m.org,pid,child);if(!s)fail(404,'Solution not found');if(s.author===m.id||isBuilder)fail(403,'Self-review is not allowed.');if(s.status!=='review'||p.status!=='review')fail(409,'Solution is not awaiting review.');
-          const feedback=str(b.feedback??'','feedback',decision==='changes_requested'?10:0,1000);
-          transaction(db,()=>{run('UPDATE solutions SET status=?,feedback=? WHERE org=? AND id=?',decision,feedback,m.org,child);run('UPDATE problems SET status=? WHERE org=? AND id=?',decision==='approved'?'published':'building',m.org,pid);audit(m,'solution.'+decision,child)});return json(res,200,{ok:true});
+          const feedback=str(b.feedback??'','feedback',10,1000),scores=scorecard(b.scorecard);
+          if(decision==='approved'&&Object.values(scores).some(value=>value!=='meets'))fail(400,'All criteria must meet expectations before approval.');
+          transaction(db,()=>{run('UPDATE solutions SET status=?,feedback=?,scorecard=?,reviewed_at=? WHERE org=? AND id=?',decision,feedback,JSON.stringify(scores),now(),m.org,child);run('UPDATE problems SET status=? WHERE org=? AND id=?',decision==='approved'?'published':'building',m.org,pid);audit(m,'solution.'+decision,child)});return json(res,200,{ok:true});
         }
       }
       if(method==='GET'&&path==='/api/tools')return json(res,200,{items:list("SELECT s.id,s.problem,s.title,s.description,s.url,s.created,m.name author_name FROM solutions s JOIN members m ON m.org=s.org AND m.id=s.author WHERE s.org=? AND s.status='approved' ORDER BY s.created DESC LIMIT 100",m.org)});

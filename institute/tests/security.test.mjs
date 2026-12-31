@@ -6,6 +6,8 @@ import {createApp} from '../server.mjs';
 let server,db,origin,admin,other,student,student2,faculty,pid,appId,solutionId;
 let clock=Date.now();
 const pw=token();
+const passing={functionality:'meets',security:'meets',usability:'meets',maintainability:'meets',documentation:'meets'};
+const approval={decision:'approved',feedback:'All criteria have been checked.',scorecard:passing};
 async function request(path,session=null,data=undefined,opts={}){
  const headers={...(data!==undefined?{'Content-Type':'application/json',Origin:origin}:{}),...(session?{Cookie:session.cookie,'X-CSRF-Token':session.csrf}:{}),...opts.headers};
  const r=await fetch(origin+'/api/'+path,{method:opts.method||(data!==undefined?'POST':'GET'),headers,...(data!==undefined?{body:JSON.stringify(data)}:{})});
@@ -79,12 +81,12 @@ test('solution submissions, URL validation, review and published library',async(
  assert.equal((await request('problems/'+pid+'/submit',student,{...b,url:'https://user:pass@example.test'})).status,400);
  const r=await request('problems/'+pid+'/submit',student,b);assert.equal(r.status,201);solutionId=r.data.id;
  assert.equal((await request('tools',student)).data.items.length,0);assert.equal((await request('problems/'+pid,student2)).data.solutions.length,0);
- assert.equal((await request('problems/'+pid+'/review/'+solutionId,other,{decision:'approved'})).status,404);
- assert.equal((await request('problems/'+pid+'/review/'+solutionId,student,{decision:'approved'})).status,403);
+ assert.equal((await request('problems/'+pid+'/review/'+solutionId,other,approval)).status,404);
+ assert.equal((await request('problems/'+pid+'/review/'+solutionId,student,approval)).status,403);
  assert.equal((await request('problems/'+pid+'/review/'+solutionId,admin,{decision:'changes_requested'})).status,400);
- assert.equal((await request('problems/'+pid+'/review/'+solutionId,faculty,{decision:'changes_requested',feedback:'Please add documentation.'})).status,200);
+ assert.equal((await request('problems/'+pid+'/review/'+solutionId,faculty,{decision:'changes_requested',feedback:'Please add documentation.',scorecard:{...passing,documentation:'revise'}})).status,200);
  const again=await request('problems/'+pid+'/submit',student,b);assert.equal(again.status,201);
- assert.equal((await request('problems/'+pid+'/review/'+again.data.id,admin,{decision:'approved'})).status,200);
+ assert.equal((await request('problems/'+pid+'/review/'+again.data.id,admin,approval)).status,200);
  assert.equal((await request('tools',student2)).data.items.length,1);assert.equal((await request('tools',other)).data.items.length,0);
  assert.equal((await request('problems/'+pid,admin)).data.problem.status,'published');
 });

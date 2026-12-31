@@ -14,9 +14,10 @@ db.prepare("UPDATE problems SET team_size=3,status='building' WHERE id=?").run(a
 const apply=db.prepare("INSERT INTO applications(id,org,problem,member,note,status,created) VALUES(?,?,?,?,?,'accepted',?)");
 apply.run(randomUUID(),org,accessible,student,'Synthetic demo: build the directory interface.',Date.now());
 apply.run(randomUUID(),org,accessible,student2,'Synthetic demo: prepare the data model.',Date.now());
-const milestone=db.prepare('INSERT INTO milestones(id,org,problem,author,title,done,created) VALUES(?,?,?,?,?,?,?)');
-milestone.run(randomUUID(),org,accessible,student,'Define accessible-room fields',1,Date.now()-1000);
-milestone.run(randomUUID(),org,accessible,student2,'Build searchable directory',0,Date.now());
+const milestone=db.prepare('INSERT INTO milestones(id,org,problem,author,title,done,created,description,due_on,blocker) VALUES(?,?,?,?,?,?,?,?,?,?)');
+const offsetDate=days=>new Date(Date.now()+days*86400000).toISOString().slice(0,10);
+milestone.run(randomUUID(),org,accessible,student,'Define accessible-room fields',1,Date.now()-1000,'Agree the room data fields and include accessible entrance details.',offsetDate(-2),'');
+milestone.run(randomUUID(),org,accessible,student2,'Build searchable directory',0,Date.now(),'Implement and verify room search with a keyboard-accessible interface.',offsetDate(5),'Waiting for synthetic room data.');
 db.prepare('INSERT INTO developer_profiles VALUES(?,?,?,?,?)').run(org,student,'Synthetic demo profile','JavaScript, SQLite','');
 });
 console.log('Synthetic demo only. Institute code: campus-demo\nAdmin: admin@example.test\nStudents: builder@example.test, builder2@example.test\nFaculty: faculty@example.test\nGenerated demo password: '+password);db.close();

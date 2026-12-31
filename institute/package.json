@@ -1,6 +1,6 @@
 {
   "name": "blynx-institute-toolhub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -13,6 +13,7 @@
     "demo": "node scripts/demo.mjs",
     "backup": "node scripts/backup.mjs",
     "restore": "node scripts/restore.mjs",
-    "recover-admin": "node scripts/recover-admin.mjs"
+    "recover-admin": "node scripts/recover-admin.mjs",
+    "check": "node --check server.mjs && node --check db.mjs && node --check public/app.js && node --check scripts/demo.mjs"
   }
 }

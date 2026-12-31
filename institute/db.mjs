@@ -48,6 +48,15 @@ export function openDb(path='data/blynx.sqlite') {
       db.exec('ALTER TABLE problems ADD COLUMN team_size INTEGER NOT NULL DEFAULT 1 CHECK(team_size BETWEEN 1 AND 6)');
     }
     if(!db.prepare('PRAGMA table_info(members)').all().some(c=>c.name==='auth_version'))db.exec('ALTER TABLE members ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0');
+    // Additive v0.3 migration. Empty legacy fields remain valid and are not fabricated.
+    const addColumn=(table,name,definition)=>{
+      if(!db.prepare('PRAGMA table_info('+table+')').all().some(c=>c.name===name))db.exec('ALTER TABLE '+table+' ADD COLUMN '+name+' '+definition);
+    };
+    addColumn('milestones','description',"TEXT NOT NULL DEFAULT ''");
+    addColumn('milestones','due_on',"TEXT NOT NULL DEFAULT ''");
+    addColumn('milestones','blocker',"TEXT NOT NULL DEFAULT ''");
+    addColumn('solutions','scorecard',"TEXT NOT NULL DEFAULT ''");
+    addColumn('solutions','reviewed_at','INTEGER');
   });
   return db;
 }
