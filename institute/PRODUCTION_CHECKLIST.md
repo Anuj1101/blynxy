@@ -29,6 +29,6 @@ This is a security-conscious initial release candidate, not a certification of p
 - [ ] Obtain approval for production hosting and live institution onboarding; no deployment or outreach assumed.
 
 ## Verification limitation
-21 automated tests passed on Node 24.24.0 (18 API/operation/migration tests and 3 DOM-construction smoke tests). Frontend and server syntax checks passed. Full browser interaction and visual desktop/mobile validation remain pending because the execution environment did not contain a working Chromium binary. Optional browser-check script is provided; it has not run through real rendering.
+26 automated tests passed on Node 24.24.0 (19 API/operation/migration/static-asset tests and 7 DOM-construction/contrast smoke tests). Frontend and server syntax checks passed. Full browser interaction and visual desktop/mobile validation remain pending because the execution environment did not contain a working Chromium binary. Optional browser-check script is provided; it has not run through real rendering.
 
 Do not promise that the service is fully secure, compliant, enterprise-scalable, or universally production-ready until these gates are addressed.

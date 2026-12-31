@@ -5,6 +5,7 @@ Install Python Playwright + target browser on a development machine:
   python -m playwright install chromium
   python scripts/browser-check.py chromium
 Supports firefox or webkit when their Playwright binaries are installed.
+Set BLYNX_QA_SCREENSHOTS to a scratch directory to save synthetic screenshots.
 No browser runtime dependency is added to Blynx.
 """
 from pathlib import Path
@@ -19,6 +20,9 @@ import urllib.request
 from playwright.sync_api import sync_playwright, expect
 
 root = Path(__file__).resolve().parents[1]
+screenshot_dir = Path(os.environ["BLYNX_QA_SCREENSHOTS"]) if os.environ.get("BLYNX_QA_SCREENSHOTS") else None
+if screenshot_dir:
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
 browser_name = sys.argv[1] if len(sys.argv) > 1 else "chromium"
 if browser_name not in ("chromium", "firefox", "webkit"):
     raise SystemExit("Choose chromium, firefox or webkit.")
@@ -52,6 +56,10 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
                 def fit():
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"Horizontal overflow at {width}px"
 
+                def screenshot(label):
+                    if screenshot_dir:
+                        page.screenshot(path=str(screenshot_dir / f"{browser_name}-{width}-{label}.png"), full_page=True)
+
                 def login(email):
                     page.goto(origin)
                     page.get_by_label("Institute code").fill("campus-demo")
@@ -59,15 +67,24 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
                     page.get_by_label("Password", exact=True).fill(password)
                     page.get_by_role("button", name="Sign in", exact=True).click()
                     expect(page.get_by_role("heading", name="Overview", exact=True)).to_be_visible()
+                    page.evaluate("document.fonts.ready")
+                    assert page.evaluate("document.fonts.check('700 24px Barlow Condensed')")
+                    assert page.evaluate("document.fonts.check('400 16px IBM Plex Sans')")
+                    expect(page.locator(".workbench")).to_be_visible()
                     fit()
 
                 login("builder@example.test")
+                screenshot("overview")
+                page.get_by_role("button", name=re.compile(r"^Open problems:")).click()
+                expect(page.get_by_label("Filter by status")).to_have_value("open")
+                fit()
                 page.get_by_role("button", name="My projects").click()
                 expect(page.get_by_role("heading", name="My projects")).to_be_visible()
                 page.get_by_role("button", name="Open project").click()
                 expect(page.get_by_role("heading", name="Milestone plan")).to_be_visible()
                 expect(page.get_by_text("Blocked", exact=True)).to_be_visible()
                 fit()
+                screenshot("milestone-plan")
                 card = page.locator(".milestone-card").filter(has_text="Build searchable directory")
                 card.get_by_text("Edit milestone", exact=True).click()
                 card.get_by_label("Status", exact=True).select_option("todo")
@@ -84,9 +101,13 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
                 page.get_by_role("button", name="Sign out").click()
 
                 login("faculty@example.test")
-                page.get_by_role("button", name="Faculty & reports").click()
+                faculty_nav = page.get_by_role("button", name="Faculty & reports")
+                if not faculty_nav.is_visible():
+                    page.locator(".secondary-nav > summary").click()
+                faculty_nav.click()
                 page.get_by_role("button", name="View problem").click()
                 expect(page.get_by_role("heading", name="Assess submission")).to_be_visible()
+                screenshot("faculty-review")
                 for name in ("Functionality", "Security & privacy", "Usability & accessibility", "Maintainability", "Documentation"):
                     page.get_by_label(name, exact=True).select_option("meets")
                 page.get_by_label("Usability & accessibility", exact=True).select_option("revise")

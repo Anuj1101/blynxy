@@ -27,6 +27,15 @@ test('anonymous routes denied, safe response headers, session cookie',async()=>{
  const r=await fetch(origin+'/');assert.equal(r.status,200);assert.match(r.headers.get('content-security-policy'),/frame-ancestors 'none'/);assert.equal(r.headers.get('x-content-type-options'),'nosniff');
  assert.equal((await fetch(origin+'/db.mjs')).status,404);
 });
+test('locally hosted fonts are allowlisted static assets, with no public filesystem access',async()=>{
+ for(const name of ['barlow-condensed-bold.ttf','ibm-plex-sans-regular.ttf','ibm-plex-sans-bold.ttf']){
+  const r=await fetch(origin+'/fonts/'+name);assert.equal(r.status,200);assert.equal(r.headers.get('content-type'),'font/ttf');
+  const b=Buffer.from(await r.arrayBuffer());assert.equal(b.readUInt32BE(0),0x00010000);assert.ok(b.length>10000);
+  assert.match(r.headers.get('cache-control'),/public, max-age=/);
+ }
+ assert.equal((await fetch(origin+'/fonts/does-not-exist.ttf')).status,404);
+ assert.equal((await fetch(origin+'/fonts/barlow-OFL.txt')).status,404);
+});
 test('production cookie mode rejects HTTP origin',()=>assert.throws(()=>createApp({db,origin,secureCookie:true}),/HTTPS/));
 test('invalid credentials and malformed requests fail securely',async()=>{
  assert.equal((await request('login',null,{email:'unknown@example.test',institute:'alpha',password:pw})).status,401);

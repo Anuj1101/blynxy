@@ -17,7 +17,7 @@ const reviewCriteria=[
 ];
 const TEN_HOURS=10*60*60*1000;
 const dummyHash='00000000000000000000000000000000:'+ '00'.repeat(64);
-const assets = new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']]].map(([k,[f,t]])=>[k,[readFileSync(new URL('./public/'+f,import.meta.url)),t]]));
+const assets = new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']],['/fonts/barlow-condensed-bold.ttf',['fonts/barlow-condensed-bold.ttf','font/ttf']],['/fonts/ibm-plex-sans-regular.ttf',['fonts/ibm-plex-sans-regular.ttf','font/ttf']],['/fonts/ibm-plex-sans-bold.ttf',['fonts/ibm-plex-sans-bold.ttf','font/ttf']]].map(([k,[f,t]])=>[k,[readFileSync(new URL('./public/'+f,import.meta.url)),t]]));
 class ApiError extends Error {constructor(status,message){super(message);this.status=status;}}
 const fail=(code,msg)=>{throw new ApiError(code,msg)};
 const str=(v,label,min,max)=>{if(typeof v!=='string'||v.trim().length<min||v.trim().length>max||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v))fail(400,'Invalid '+label);return v.trim()};
@@ -74,7 +74,7 @@ export function createApp({db,origin,secureCookie=false,now=Date.now,verifyLogin
     try{
       const url=new URL(req.url,origin),path=url.pathname,method=req.method;
       if(method==='GET'&&path==='/healthz'){q('SELECT 1');return json(res,200,{ok:true});}
-      if(method==='GET'&&assets.has(path)){const [data,type]=assets.get(path);res.writeHead(200,{'Content-Type':type,'Cache-Control':'no-cache'});return res.end(data);}
+      if(method==='GET'&&assets.has(path)){const [data,type]=assets.get(path);res.writeHead(200,{'Content-Type':type,'Cache-Control':type==='font/ttf'?'public, max-age=86400':'no-cache'});return res.end(data);}
       if(!path.startsWith('/api/'))fail(404,'Not found');
       if(!['GET','POST'].includes(method))fail(405,'Method not allowed');
       if(method==='POST'&&req.headers.origin!==origin)fail(403,'Origin not allowed');
