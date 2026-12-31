@@ -26,7 +26,8 @@ async function run(user,detail,{items=[project],initial='detail:'+pid,counts={op
  const requests=[];
  const fetch=async(url,opts)=>{
   const path=url.slice(5);requests.push({path,opts});
-  const value=path==='me'?user:path==='overview'?counts:path==='problems'||path.startsWith('problems?')?{items,total:items.length,page:1}:path==='problems/'+pid?detail:path==='tools'?{items:[]}:opts?.method==='POST'?{ok:true}:null;
+  if(path==='me'&&!user)return {ok:false,status:401,json:async()=>({error:'Sign in required'})};
+  const value=path==='me'?user:path==='overview'?counts:path==='problems'||path.startsWith('problems?')?{items,total:items.length,page:1}:path==='problems/'+pid?detail:path==='tools'||path==='projects'?{items:[]}:path==='profile'?{bio:'',skills:'',portfolio:''}:path==='reports'?{contributors:0,milestoneCounts:{done:0},reviewTotal:0,reviewQueue:[],categories:[]}:path==='admin/audit'?{items:[]}:path.startsWith('admin/members?')?{items:[],total:0,page:1}:opts?.method==='POST'?{ok:true}:null;
   assert.notEqual(value,null,'Unexpected API request '+path);return{ok:true,json:async()=>value};
  };
  const result=await new AsyncFunction('document','Node','fetch','setTimeout','clearTimeout',code+'\nreturn {navigate};')(doc,Element,fetch,()=>0,()=>{});
@@ -120,4 +121,75 @@ test('core CSS contrast and visible-focus declarations meet stated targets',()=>
  assert.match(css,/:focus-visible\s*\{/);
  assert.match(css,/prefers-reduced-motion: reduce/);
  assert.match(css,/@media \(max-width: 380px\)/);
+});
+
+test('sign-in and join help describe registered credentials and private invitation, with recovery navigation',async()=>{
+ const r=await run(null,null,{initial:'overview'});
+ const help=r.find('summary','Need help signing in?')[0];
+ assert.ok(help);
+ assert.match(r.app.textContent,/code provided by your administrator/);
+ assert.match(r.app.textContent,/email registered with that institute/);
+ assert.match(r.app.textContent,/Keep passwords and access codes private/);
+ r.find('button','Join workspace')[0].listeners.click();
+ assert.equal(r.find('summary','How invitations work').length,1);
+ assert.match(r.app.textContent,/Codes expire after 48 hours/);
+ r.find('button','Sign in')[0].listeners.click();
+ r.find('button','Recover account')[0].listeners.click();
+ assert.match(r.app.textContent,/one-time recovery code/);
+ assert.ok(r.requests.every(x=>x.opts.method==='GET'));
+});
+
+test('student tutorial is discoverable, navigates actual steps and resumes after following a guide action',async()=>{
+ const r=await run(makeUser('student','builder'),baseDetail,{initial:'overview',items:[openProblem]});
+ assert.equal(r.find('button','Help & tutorial').length,1);
+ const before=r.requests.length;
+ await r.find('button','Start tutorial')[0].listeners.click();
+ assert.equal(r.requests.length,before,'Tutorial should have no API side effects');
+ assert.equal(r.find('h2','Student builder guide').length,1);
+ assert.equal(r.find('h2','Set up your developer profile').length,1);
+ assert.equal(r.find('button','Previous step')[0].attrs.disabled,'');
+ assert.equal(r.find('button','Open Administration').length,0);
+ assert.equal(r.find('button','Open Faculty & reports').length,0);
+ await r.find('button','Open Account')[0].listeners.click();
+ assert.equal(r.find('h1','Your account').length,1);
+ await r.find('button','Help & tutorial')[0].listeners.click();
+ r.find('button','Next step')[0].listeners.click();
+ assert.equal(r.find('h2','Find a problem and apply').length,1);
+ assert.equal(r.query(e=>e.attrs['aria-current']==='step').length,1);
+ await r.find('button','Find open problems')[0].listeners.click();
+ assert.equal(r.query(e=>e.attrs['aria-label']==='Filter by status')[0].value,'open');
+ await r.find('button','Help & tutorial')[0].listeners.click();
+ assert.equal(r.find('h2','Find a problem and apply').length,1);
+ r.find('button','Previous step')[0].listeners.click();
+ assert.equal(r.find('h2','Set up your developer profile').length,1);
+ r.find('button','Choose a builder team')[0].listeners.click();
+ assert.equal(r.find('button','Restart tutorial').length,1);
+ r.find('button','Restart tutorial')[0].listeners.click();
+ assert.equal(r.find('h2','Set up your developer profile').length,1);
+ assert.ok(r.requests.every(x=>x.opts.method==='GET'));
+});
+
+test('faculty help links to the real review queue and explains independent approval',async()=>{
+ const r=await run(makeUser('faculty','reviewer'),baseDetail,{initial:'help'});
+ assert.equal(r.find('h2','Faculty reviewer guide').length,1);
+ assert.equal(r.find('button','Open Administration').length,0);
+ r.find('button','Review a submitted tool')[0].listeners.click();
+ assert.match(r.app.textContent,/Do not review your own team/);
+ assert.match(r.app.textContent,/every criterion meets expectations/);
+ await r.find('button','Open Faculty & reports')[0].listeners.click();
+ assert.equal(r.requests.at(-1).path,'reports');
+ assert.equal(r.find('h2','Review queue').length,1);
+ assert.ok(r.requests.every(x=>x.opts.method==='GET'));
+});
+
+test('administrator guide explains invitation and verified account recovery without exposing a secret',async()=>{
+ const r=await run(makeUser('admin','admin'),baseDetail,{initial:'help'});
+ assert.equal(r.find('h2','Institute administrator guide').length,1);
+ assert.match(r.app.textContent,/48 hours/);
+ r.find('button','Manage member access')[0].listeners.click();
+ assert.match(r.app.textContent,/30 minutes/);
+ assert.match(r.app.textContent,/Verify identity through a trusted private channel/);
+ await r.find('button','Open Administration')[0].listeners.click();
+ assert.equal(r.find('h1','Administration').length,1);
+ assert.ok(r.requests.every(x=>x.opts.method==='GET'));
 });

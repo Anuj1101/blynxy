@@ -6,6 +6,7 @@ Install Python Playwright + target browser on a development machine:
   python scripts/browser-check.py chromium
 Supports firefox or webkit when their Playwright binaries are installed.
 Set BLYNX_QA_SCREENSHOTS to a scratch directory to save synthetic screenshots.
+Set BLYNX_QA_BROWSER_EXECUTABLE to use an installed compatible browser binary.
 No browser runtime dependency is added to Blynx.
 """
 from pathlib import Path
@@ -46,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
         else:
             raise RuntimeError("Application did not start.")
         with sync_playwright() as pw:
-            browser = getattr(pw, browser_name).launch()
+            browser = getattr(pw, browser_name).launch(**({"executable_path": os.environ["BLYNX_QA_BROWSER_EXECUTABLE"]} if os.environ.get("BLYNX_QA_BROWSER_EXECUTABLE") else {}))
             for width in (360, 768, 1440):
                 context = browser.new_context(viewport={"width": width, "height": 900})
                 page = context.new_page()
@@ -62,6 +63,10 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
 
                 def login(email):
                     page.goto(origin)
+                    page.get_by_text("Need help signing in?", exact=True).click()
+                    expect(page.get_by_text("Use the code provided by your administrator", exact=False)).to_be_visible()
+                    fit()
+                    page.get_by_text("Need help signing in?", exact=True).click()
                     page.get_by_label("Institute code").fill("campus-demo")
                     page.get_by_label("Email address").fill(email)
                     page.get_by_label("Password", exact=True).fill(password)
@@ -75,6 +80,23 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
 
                 login("builder@example.test")
                 screenshot("overview")
+                page.get_by_role("button", name="Start tutorial", exact=True).click()
+                expect(page.get_by_role("heading", name="Student builder guide")).to_be_visible()
+                expect(page.get_by_role("heading", name="Set up your developer profile")).to_be_visible()
+                expect(page.get_by_role("button", name="Previous step")).to_be_disabled()
+                fit()
+                screenshot("student-guide")
+                page.get_by_role("button", name="Next step").click()
+                expect(page.get_by_role("heading", name="Find a problem and apply")).to_be_visible()
+                page.get_by_role("button", name="Find open problems").click()
+                expect(page.get_by_label("Filter by status")).to_have_value("open")
+                page.get_by_role("button", name="Help & tutorial").click()
+                expect(page.get_by_role("heading", name="Find a problem and apply")).to_be_visible()
+                page.get_by_text("Who can choose builders or review a solution?", exact=True).click()
+                expect(page.get_by_text("The problem requester, faculty and administrators", exact=False)).to_be_visible()
+                fit()
+                page.get_by_role("button", name="Overview", exact=True).click()
+                expect(page.get_by_role("heading", name="Overview", exact=True)).to_be_visible()
                 page.get_by_role("button", name=re.compile(r"^Open problems:")).click()
                 expect(page.get_by_label("Filter by status")).to_have_value("open")
                 fit()
@@ -101,6 +123,17 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
                 page.get_by_role("button", name="Sign out").click()
 
                 login("faculty@example.test")
+                page.get_by_role("button", name="Help & tutorial").click()
+                expect(page.get_by_role("heading", name="Faculty reviewer guide")).to_be_visible()
+                menu = page.locator(".guide-steps-menu > summary")
+                if not page.get_by_role("button", name="Review a submitted tool", exact=False).is_visible():
+                    menu.click()
+                page.get_by_role("button", name="Review a submitted tool", exact=False).click()
+                fit()
+                screenshot("faculty-guide")
+                page.get_by_role("button", name="Open Faculty & reports").click()
+                expect(page.get_by_role("heading", name="Faculty & reports")).to_be_visible()
+                page.get_by_role("button", name="Overview", exact=True).click()
                 faculty_nav = page.get_by_role("button", name="Faculty & reports")
                 if not faculty_nav.is_visible():
                     page.locator(".secondary-nav > summary").click()
@@ -131,9 +164,19 @@ with tempfile.TemporaryDirectory(prefix="blynx-ui-qa-") as folder:
                 card.get_by_label("Blocker (required when blocked)").fill("Waiting for synthetic room data.")
                 card.get_by_role("button", name="Save milestone").click()
                 expect(page.get_by_text("Blocked", exact=True)).to_be_visible()
+                page.get_by_role("button", name="Sign out").click()
+                login("admin@example.test")
+                page.get_by_role("button", name="Help & tutorial").click()
+                expect(page.get_by_role("heading", name="Institute administrator guide")).to_be_visible()
+                expect(page.get_by_role("heading", name="Invite faculty and students")).to_be_visible()
+                fit()
+                screenshot("admin-guide")
+                page.get_by_role("button", name="Open Administration").click()
+                expect(page.get_by_role("heading", name="Administration")).to_be_visible()
+                fit()
                 assert not errors, errors
                 context.close()
-                print(f"PASS {browser_name} {width}px: login, builder, milestone, review, revision, overflow")
+                print(f"PASS {browser_name} {width}px: login help, all role tutorials, navigation, milestone, review, revision, overflow")
             browser.close()
     finally:
         server.terminate()

@@ -322,3 +322,63 @@ progress { display: block; width: 100%; height: 10px; accent-color: var(--blue);
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; }
 }
+
+/* A compact campus handbook. The numbered index is a navigation aid for
+   a real sequence, not visual decoration. */
+.guide-entry {
+  display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  border-left: 4px solid var(--blue); padding: 12px 16px; background: var(--blue-wash);
+}
+.guide-entry p { color: var(--muted); margin-top: 4px; }
+.guide-entry .secondary { flex-shrink: 0; }
+.guide-book {
+  display: grid; grid-template-columns: minmax(200px, .8fr) minmax(0, 1.7fr);
+  border: 1px solid var(--line); background: var(--surface); border-radius: 6px;
+}
+.guide-index { background: var(--blue-wash); padding: 22px 18px; min-width: 0; border-radius: 5px 0 0 5px; }
+.guide-index h2 { font: 700 1.875rem/1.06 var(--display); }
+.guide-index p { color: var(--muted); margin: 10px 0 18px; }
+.guide-outline { list-style: none; display: grid; gap: 5px; padding: 0; margin: 0; }
+.guide-step {
+  display: grid; grid-template-columns: 24px minmax(0,1fr); align-items: center;
+  gap: 10px; width: 100%; padding: 9px 8px; min-height: 44px; border: 1px solid transparent;
+  border-radius: 4px; text-align: left; background: transparent; color: var(--ink);
+  font-size: .9375rem; line-height: 1.32; font-weight: 700; overflow-wrap: anywhere;
+}
+.guide-step:hover { background: var(--surface); }
+.guide-step.current { border-color: var(--blue); background: var(--surface); color: var(--blue-dark); }
+.guide-number { display: grid; place-items: center; height: 24px; border: 1px solid var(--control); border-radius: 50%; font-size: .8125rem; }
+.guide-step.current .guide-number { background: var(--blue); color: white; border-color: var(--blue); }
+.guide-sheet { min-width: 0; padding: clamp(20px,3.5vw,42px); display: flex; flex-direction: column; align-items: flex-start; gap: 18px; }
+.guide-count { font-size: .875rem; color: var(--muted); font-weight: 700; }
+.guide-sheet h2 { font: 700 clamp(2rem,3.6vw,2.85rem)/1.05 var(--display); }
+.guide-instructions { padding-left: 1.4em; margin: 0; display: grid; gap: 12px; max-width: 65ch; }
+.guide-instructions li { padding-left: 5px; }
+.guide-example { border-left: 3px solid var(--blue); padding: 12px 15px; background: var(--paper); width: 100%; max-width: 65ch; }
+.guide-example p { margin-top: 5px; }
+.guide-controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line); padding-top: 18px; width: 100%; margin-top: auto; }
+.guide-faq { max-width: 920px; }
+.guide-faq h2 { margin: 0 0 12px; }
+.guide-question { border-top: 1px solid var(--line); background: var(--surface); padding-inline: 16px; }
+.guide-question:last-child { border-bottom: 1px solid var(--line); }
+.guide-question summary, .signin-help summary { min-height: 44px; padding-block: 13px; font-weight: 700; color: var(--blue-dark); }
+.guide-question p { padding: 0 0 18px; max-width: 70ch; }
+.guide-footer { font-size: .875rem; }
+.signin-help { margin-top: 18px; padding-top: 5px; border-top: 1px solid var(--line); }
+.signin-help-body { font-size: .9375rem; }
+.signin-help-body ol { padding-left: 1.35em; display: grid; gap: 10px; }
+.signin-help-body p { margin-top: 12px; }
+@media (max-width: 900px) {
+  .guide-book { grid-template-columns: minmax(0,1fr); }
+  .guide-index { border-radius: 5px 5px 0 0; }
+  .guide-outline { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 760px) {
+  .nav-primary .nav-item:last-child { grid-column: 1 / -1; }
+  .guide-entry { flex-wrap: wrap; }
+  .guide-entry .secondary { flex-shrink: 1; }
+  .guide-index, .guide-sheet { padding: 16px; }
+  .guide-outline { grid-template-columns: 1fr; }
+}
+
+.guide-steps-menu summary { min-height: 44px; padding-block: 9px; color: var(--blue-dark); font-weight: 700; }
